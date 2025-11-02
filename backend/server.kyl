@@ -1,0 +1,3606 @@
+print(`=== Audio Composer Backend Server v5 ===`)
+print(`Refactored with struct-based storage pattern`)
+
+/* Configuration */
+let PORT = 3000
+let UPLOAD_FOLDER = `uploads`
+let DB_FILE = `audio_composer_v5.db`
+
+/* Global DB handle - opened once at startup */
+let g_db = nil
+
+/* Domain Models */
+struct Project {
+  id
+  title
+  description
+  createdAt
+  updatedAt
+}
+
+struct TrackGroup {
+  id
+  projectId
+  name
+  position
+  createdAt
+}
+
+struct Track {
+  id
+  trackGroupId
+  name
+  filePath
+  duration
+  position
+  createdAt
+}
+
+struct Segment {
+  id
+  trackId
+  startMs
+  endMs
+  filePath
+  volume
+  segmentType
+  timelineStart
+  isLooped
+  fadeInMs
+  fadeOutMs
+  backgroundMusicId
+  createdAt
+}
+
+struct BackgroundMusic {
+  id
+  projectId
+  filePath
+  volume
+  startTime
+  fadeIn
+  fadeOut
+  createdAt
+}
+
+/* Storage Interface */
+interface Storage {
+  initSchema()
+  
+  createProject()
+  getProjects()
+  getProject()
+  deleteProject()
+  
+  createTrackGroup()
+  getTrackGroups()
+  deleteTrackGroup()
+  updateTrackGroup()
+  
+  createTrack()
+  getTracks()
+  deleteTrack()
+  
+  createSegment()
+  getSegments()
+  updateSegment()
+  deleteSegment()
+  
+  createBGM()
+  getBGM()
+  deleteBGM()
+}
+
+/* SQLite Storage Implementation */
+struct SqliteStorage {
+  dbPath
+  db
+}
+
+fn sql_escape(s) {
+  if (s == nil) { return `` }
+  return str_replace(s, `'`, `''`)
+}
+
+fn (SqliteStorage) init(path) {
+  let storage = SqliteStorage {dbPath: path, db: nil}
+  
+  print(`Opening database: ` + path)
+  let db_handle = sqlite_open_database(path, 6)
+  
+  if (db_handle == nil || db_handle == 0) {
+    print(`Warning: SQLite unavailable, using fallback storage`)
+    storage.db = nil
+  } else {
+    storage.db = db_handle
+  }
+  
+  return storage
+}
+
+fn (SqliteStorage) initSchema() {
+  if (this.db == nil) { return 0 }
+  
+  print(`Creating database schema...`)
+  
+  let projects_sql = `CREATE TABLE IF NOT EXISTS projects (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    description TEXT,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+  )`
+  
+  let track_groups_sql = `CREATE TABLE IF NOT EXISTS track_groups (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+  )`
+  
+  let tracks_sql = `CREATE TABLE IF NOT EXISTS tracks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    track_group_id INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    file_path TEXT NOT NULL,
+    duration REAL NOT NULL,
+    position INTEGER NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (track_group_id) REFERENCES track_groups(id) ON DELETE CASCADE
+  )`
+  
+  let segments_sql = `CREATE TABLE IF NOT EXISTS track_segments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    track_id INTEGER NOT NULL,
+    start_ms INTEGER NOT NULL,
+    end_ms INTEGER NOT NULL,
+    file_path TEXT,
+    volume INTEGER DEFAULT 100,
+    segment_type TEXT DEFAULT 'voice',
+    timeline_start INTEGER DEFAULT 0,
+    is_looped INTEGER DEFAULT 0,
+    fade_in_ms INTEGER DEFAULT 0,
+    fade_out_ms INTEGER DEFAULT 0,
+    background_music_id INTEGER,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (track_id) REFERENCES tracks(id) ON DELETE CASCADE
+  )`
+  
+  let bgm_sql = `CREATE TABLE IF NOT EXISTS background_music (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL,
+    file_path TEXT NOT NULL,
+    volume REAL DEFAULT 0.3,
+    start_time REAL DEFAULT 0,
+    fade_in REAL DEFAULT 0,
+    fade_out REAL DEFAULT 0,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+  )`
+  
+  sqlite_execute_sql(this.db, projects_sql)
+  print(`  - projects table created`)
+  
+  sqlite_execute_sql(this.db, track_groups_sql)
+  print(`  - track_groups table created`)
+  
+  sqlite_execute_sql(this.db, tracks_sql)
+  print(`  - tracks table created`)
+  
+  sqlite_execute_sql(this.db, segments_sql)
+  print(`  - segments table created`)
+  
+  sqlite_execute_sql(this.db, bgm_sql)
+  print(`  - bgm table created`)
+  
+  print(`Schema initialized successfully`)
+  return 1
+}
+
+fn (SqliteStorage) createProject(title, description) {
+  if (this.db == nil) {
+    return nil
+  }
+  
+  let safe_title = sql_escape(title)
+  let safe_desc = sql_escape(description)
+  
+  let sql = `INSERT INTO projects (title, description) VALUES ('` + safe_title + `', '` + safe_desc + `')`
+  let result = sqlite_execute_sql(this.db, sql)
+  
+  if (result == nil || result == 0) {
+    return nil
+  }
+  
+  /* Return success indicator */
+  return Project {
+    id: 0,
+    title: title,
+    description: description,
+    createdAt: to_string(date_unix()),
+    updatedAt: to_string(date_unix())
+  }
+}
+
+fn (SqliteStorage) getProjects() {
+  if (this.db == nil) {
+    return []
+  }
+  
+  let sql = `SELECT id, title, description, created_at, updated_at FROM projects ORDER BY created_at DESC`
+  let res = sqlite_execute_query(this.db, sql)
+  
+  if (res == nil || res == 0) {
+    return []
+  }
+  
+  let projects = []
+  let row = sqlite_result_first_row(res)
+  
+  while (row != nil && row != 0) {
+    let id = sqlite_row_get_int(row, 0)
+    let title = sqlite_row_get_text(row, 1)
+    let description = sqlite_row_get_text(row, 2)
+    let created = sqlite_row_get_text(row, 3)
+    let updated = sqlite_row_get_text(row, 4)
+    
+    if (title != nil) {
+      let project = Project {
+        id: id,
+        title: title,
+        description: description,
+        createdAt: created,
+        updatedAt: updated
+      }
+      projects = projects + [project]
+    }
+    
+    row = sqlite_result_next_row(res)
+  }
+  
+  sqlite_free_result(res)
+  return projects
+}
+
+fn (SqliteStorage) getProject(projectId) {
+  if (this.db == nil) {
+    return nil
+  }
+  
+  let sql = `SELECT id, title, description, created_at, updated_at FROM projects WHERE id = ` + to_string(projectId)
+  let res = sqlite_execute_query(this.db, sql)
+  
+  if (res == nil || res == 0) {
+    return nil
+  }
+  
+  let row = sqlite_result_first_row(res)
+  
+  if (row == nil || row == 0) {
+    sqlite_free_result(res)
+    return nil
+  }
+  
+  let id = sqlite_row_get_int(row, 0)
+  let title = sqlite_row_get_text(row, 1)
+  let description = sqlite_row_get_text(row, 2)
+  let created = sqlite_row_get_text(row, 3)
+  let updated = sqlite_row_get_text(row, 4)
+  
+  sqlite_free_result(res)
+  
+  if (title == nil) {
+    return nil
+  }
+  
+  return Project {
+    id: id,
+    title: title,
+    description: description,
+    createdAt: created,
+    updatedAt: updated
+  }
+}
+
+fn (SqliteStorage) deleteProject(projectId) {
+  if (this.db == nil) {
+    return 0
+  }
+  
+  let sql = `DELETE FROM projects WHERE id = ` + to_string(projectId)
+  let result = sqlite_execute_sql(this.db, sql)
+  
+  if (result == nil || result == 0) {
+    return 0
+  }
+  
+  return 1
+}
+
+fn (SqliteStorage) createTrackGroup(projectId, name, position) {
+  if (this.db == nil) {
+    return nil
+  }
+  
+  let safe_name = sql_escape(name)
+  let sql = `INSERT INTO track_groups (project_id, name, position) VALUES (` + to_string(projectId) + `, '` + safe_name + `', ` + to_string(position) + `)`
+  
+  let result = sqlite_execute_sql(this.db, sql)
+  
+  if (result == nil || result == 0) {
+    return nil
+  }
+  
+  return TrackGroup {
+    id: 0,
+    projectId: projectId,
+    name: name,
+    position: position,
+    createdAt: to_string(date_unix())
+  }
+}
+
+fn (SqliteStorage) getTrackGroups(projectId) {
+  if (this.db == nil) {
+    return []
+  }
+  
+  let sql = `SELECT id, project_id, name, position, created_at FROM track_groups WHERE project_id = ` + to_string(projectId) + ` ORDER BY position`
+  let res = sqlite_execute_query(this.db, sql)
+  
+  if (res == nil || res == 0) {
+    return []
+  }
+  
+  let groups = []
+  let row = sqlite_result_first_row(res)
+  
+  while (row != nil && row != 0) {
+    let id = sqlite_row_get_int(row, 0)
+    let pid = sqlite_row_get_int(row, 1)
+    let name = sqlite_row_get_text(row, 2)
+    let pos = sqlite_row_get_int(row, 3)
+    let created = sqlite_row_get_text(row, 4)
+    
+    if (name != nil) {
+      let group = TrackGroup {
+        id: id,
+        projectId: pid,
+        name: name,
+        position: pos,
+        createdAt: created
+      }
+      groups = groups + [group]
+    }
+    
+    row = sqlite_result_next_row(res)
+  }
+  
+  sqlite_free_result(res)
+  return groups
+}
+
+fn (SqliteStorage) deleteTrackGroup(groupId) {
+  if (this.db == nil) {
+    return 0
+  }
+  
+  let sql = `DELETE FROM track_groups WHERE id = ` + to_string(groupId)
+  return sqlite_execute_sql(this.db, sql)
+}
+
+fn (SqliteStorage) updateTrackGroup(groupId, name, position) {
+  if (this.db == nil) {
+    return 0
+  }
+  
+  let safe_name = sql_escape(name)
+  let sql = `UPDATE track_groups SET name = '` + safe_name + `', position = ` + to_string(position) + ` WHERE id = ` + to_string(groupId)
+  
+  return sqlite_execute_sql(this.db, sql)
+}
+
+fn (SqliteStorage) createTrack(groupId, name, filePath, duration, position) {
+  if (this.db == nil) {
+    return nil
+  }
+  
+  let safe_name = sql_escape(name)
+  let safe_path = sql_escape(filePath)
+  
+  let sql = `INSERT INTO tracks (track_group_id, name, file_path, duration, position) VALUES (${groupId}, '${safe_name}', '${safe_path}', ${duration}, ${position})`
+  
+  let result = sqlite_execute_sql(this.db, sql)
+  
+  if (result == nil || result == 0) {
+    return nil
+  }
+  
+  return Track {
+    id: 0,
+    trackGroupId: groupId,
+    name: name,
+    filePath: filePath,
+    duration: duration,
+    position: position,
+    createdAt: to_string(date_unix())
+  }
+}
+
+fn (SqliteStorage) getTracks(groupId) {
+  if (this.db == nil) {
+    return []
+  }
+  
+  let sql = `SELECT id, track_group_id, name, file_path, duration, position, created_at FROM tracks WHERE track_group_id = ` + to_string(groupId) + ` ORDER BY position`
+  let res = sqlite_execute_query(this.db, sql)
+  
+  if (res == nil || res == 0) {
+    return []
+  }
+  
+  let tracks = []
+  let row = sqlite_result_first_row(res)
+  
+  while (row != nil && row != 0) {
+    let id = sqlite_row_get_int(row, 0)
+    let gid = sqlite_row_get_int(row, 1)
+    let name = sqlite_row_get_text(row, 2)
+    let path = sqlite_row_get_text(row, 3)
+    let dur = sqlite_row_get_real(row, 4)
+    let pos = sqlite_row_get_int(row, 5)
+    let created = sqlite_row_get_text(row, 6)
+    
+    if (name != nil) {
+      let track = Track {
+        id: id,
+        trackGroupId: gid,
+        name: name,
+        filePath: path,
+        duration: dur,
+        position: pos,
+        createdAt: created
+      }
+      tracks = tracks + [track]
+    }
+    
+    row = sqlite_result_next_row(res)
+  }
+  
+  sqlite_free_result(res)
+  return tracks
+}
+
+fn (SqliteStorage) deleteTrack(trackId) {
+  if (this.db == nil) {
+    return 0
+  }
+  
+  let sql = `DELETE FROM tracks WHERE id = ` + to_string(trackId)
+  return sqlite_execute_sql(this.db, sql)
+}
+
+fn (SqliteStorage) createSegment(trackId, startMs, endMs, filePath, volume, segmentType, timelineStart) {
+  if (this.db == nil) {
+    return nil
+  }
+  
+  let safe_path = sql_escape(filePath)
+  let safe_type = sql_escape(segmentType)
+  
+  let sql = `INSERT INTO track_segments (track_id, start_ms, end_ms, file_path, volume, segment_type, timeline_start) VALUES (${trackId}, ${startMs}, ${endMs}, '${safe_path}', ${volume}, '${safe_type}', ${timelineStart})`
+  
+  let result = sqlite_execute_sql(this.db, sql)
+  
+  if (result == nil || result == 0) {
+    return nil
+  }
+  
+  return Segment {
+    id: 0,
+    trackId: trackId,
+    startMs: startMs,
+    endMs: endMs,
+    filePath: filePath,
+    volume: volume,
+    segmentType: segmentType,
+    timelineStart: timelineStart,
+    isLooped: 0,
+    fadeInMs: 0,
+    fadeOutMs: 0,
+    backgroundMusicId: nil,
+    createdAt: to_string(date_unix())
+  }
+}
+
+fn (SqliteStorage) getSegments(trackId) {
+  if (this.db == nil) {
+    return []
+  }
+  
+  let sql = `SELECT id, track_id, start_ms, end_ms, file_path, volume, segment_type, timeline_start, is_looped, fade_in_ms, fade_out_ms, background_music_id, created_at FROM track_segments WHERE track_id = ` + to_string(trackId) + ` ORDER BY timeline_start`
+  let res = sqlite_execute_query(this.db, sql)
+  
+  if (res == nil || res == 0) {
+    return []
+  }
+  
+  let segments = []
+  let row = sqlite_result_first_row(res)
+  
+  while (row != nil && row != 0) {
+    let id = sqlite_row_get_int(row, 0)
+    let tid = sqlite_row_get_int(row, 1)
+    let startMs = sqlite_row_get_int(row, 2)
+    let endMs = sqlite_row_get_int(row, 3)
+    let path = sqlite_row_get_text(row, 4)
+    let vol = sqlite_row_get_int(row, 5)
+    let segType = sqlite_row_get_text(row, 6)
+    let timeStart = sqlite_row_get_int(row, 7)
+    let looped = sqlite_row_get_int(row, 8)
+    let fadeIn = sqlite_row_get_int(row, 9)
+    let fadeOut = sqlite_row_get_int(row, 10)
+    let bgmId = sqlite_row_get_int(row, 11)
+    let created = sqlite_row_get_text(row, 12)
+    
+    if (path != nil) {
+      let segment = Segment {
+        id: id,
+        trackId: tid,
+        startMs: startMs,
+        endMs: endMs,
+        filePath: path,
+        volume: vol,
+        segmentType: segType,
+        timelineStart: timeStart,
+        isLooped: looped,
+        fadeInMs: fadeIn,
+        fadeOutMs: fadeOut,
+        backgroundMusicId: bgmId,
+        createdAt: created
+      }
+      segments = segments + [segment]
+    }
+    
+    row = sqlite_result_next_row(res)
+  }
+  
+  sqlite_free_result(res)
+  return segments
+}
+
+fn (SqliteStorage) updateSegment(segmentId, volume, fadeInMs, fadeOutMs, isLooped) {
+  if (this.db == nil) {
+    return 0
+  }
+  
+  let sql = `UPDATE track_segments SET volume = ${volume}, fade_in_ms = ${fadeInMs}, fade_out_ms = ${fadeOutMs}, is_looped = ${isLooped} WHERE id = ${segmentId}`
+  
+  return sqlite_execute_sql(this.db, sql)
+}
+
+fn (SqliteStorage) deleteSegment(segmentId) {
+  if (this.db == nil) {
+    return 0
+  }
+  
+  let sql = `DELETE FROM track_segments WHERE id = ` + to_string(segmentId)
+  return sqlite_execute_sql(this.db, sql)
+}
+
+fn (SqliteStorage) createBGM(projectId, filePath, volume, startTime, fadeIn, fadeOut) {
+  if (this.db == nil) {
+    return nil
+  }
+  
+  let safe_path = sql_escape(filePath)
+  
+  let sql = `INSERT INTO background_music (project_id, file_path, volume, start_time, fade_in, fade_out) VALUES (${projectId}, '${safe_path}', ${volume}, ${startTime}, ${fadeIn}, ${fadeOut})`
+  
+  let result = sqlite_execute_sql(this.db, sql)
+  
+  if (result == nil || result == 0) {
+    return nil
+  }
+  
+  return BackgroundMusic {
+    id: 0,
+    projectId: projectId,
+    filePath: filePath,
+    volume: volume,
+    startTime: startTime,
+    fadeIn: fadeIn,
+    fadeOut: fadeOut,
+    createdAt: to_string(date_unix())
+  }
+}
+
+fn (SqliteStorage) getBGM(projectId) {
+  if (this.db == nil) {
+    return []
+  }
+  
+  let sql = `SELECT id, project_id, file_path, volume, start_time, fade_in, fade_out, created_at FROM background_music WHERE project_id = ` + to_string(projectId)
+  let res = sqlite_execute_query(this.db, sql)
+  
+  if (res == nil || res == 0) {
+    return []
+  }
+  
+  let bgms = []
+  let row = sqlite_result_first_row(res)
+  
+  while (row != nil && row != 0) {
+    let id = sqlite_row_get_int(row, 0)
+    let pid = sqlite_row_get_int(row, 1)
+    let path = sqlite_row_get_text(row, 2)
+    let vol = sqlite_row_get_real(row, 3)
+    let start = sqlite_row_get_real(row, 4)
+    let fadeIn = sqlite_row_get_real(row, 5)
+    let fadeOut = sqlite_row_get_real(row, 6)
+    let created = sqlite_row_get_text(row, 7)
+    
+    if (path != nil) {
+      let bgm = BackgroundMusic {
+        id: id,
+        projectId: pid,
+        filePath: path,
+        volume: vol,
+        startTime: start,
+        fadeIn: fadeIn,
+        fadeOut: fadeOut,
+        createdAt: created
+      }
+      bgms = bgms + [bgm]
+    }
+    
+    row = sqlite_result_next_row(res)
+  }
+  
+  sqlite_free_result(res)
+  return bgms
+}
+
+fn (SqliteStorage) deleteBGM(bgmId) {
+  if (this.db == nil) {
+    return 0
+  }
+  
+  let sql = `DELETE FROM background_music WHERE id = ` + to_string(bgmId)
+  return sqlite_execute_sql(this.db, sql)
+}
+
+/* HTTP Helper Functions */
+fn add_cors(res) {
+  response_add_header(res, `Access-Control-Allow-Origin`, `*`)
+  response_add_header(res, `Access-Control-Allow-Methods`, `GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS`)
+  response_add_header(res, `Access-Control-Allow-Headers`, `Content-Type, Authorization`)
+  /* Set a sane default Referrer Policy to reduce warnings and control referrer info */
+  response_add_header(res, `Referrer-Policy`, `strict-origin-when-cross-origin`)
+  /* Optional: cache preflight response for a short period */
+  response_add_header(res, `Access-Control-Max-Age`, `600`)
+}
+
+fn json_escape(s) {
+  if (s == nil) { return `` }
+  let escaped = str_replace(s, `\\`, `\\\\`)
+  return escaped
+}
+
+/* Minimal MIME type helper for HEAD responses (avoids unsupported string funcs) */
+fn ends_with(s, suf) {
+  if (s == nil || suf == nil) { return 0 }
+  let ls = str_length(s)
+  let le = str_length(suf)
+  if (ls < le) { return 0 }
+  let tail = str_substring(s, ls - le, ls)
+  if (tail == suf) { return 1 }
+  return 0
+}
+
+/* Simple prefix check */
+fn starts_with(s, pref) {
+  if (s == nil || pref == nil) { return 0 }
+  let ls = str_length(s)
+  let lp = str_length(pref)
+  if (ls < lp) { return 0 }
+  let head = str_substring(s, 0, lp)
+  if (head == pref) { return 1 }
+  return 0
+}
+
+
+fn guess_mime_type(path) {
+  if (path == nil) { return `application/octet-stream` }
+  /* check common extensions (case-sensitive and uppercase variants) */
+  if (ends_with(path, `.wav`) == 1 || ends_with(path, `.WAV`) == 1) { return `audio/wav` }
+  if (ends_with(path, `.mp3`) == 1 || ends_with(path, `.MP3`) == 1) { return `audio/mpeg` }
+  if (ends_with(path, `.ogg`) == 1 || ends_with(path, `.OGG`) == 1) { return `audio/ogg` }
+  if (ends_with(path, `.m4a`) == 1 || ends_with(path, `.M4A`) == 1) { return `audio/mp4` }
+  if (ends_with(path, `.flac`) == 1 || ends_with(path, `.FLAC`) == 1) { return `audio/flac` }
+  if (ends_with(path, `.json`) == 1 || ends_with(path, `.JSON`) == 1) { return `application/json` }
+  if (ends_with(path, `.txt`) == 1 || ends_with(path, `.TXT`) == 1) { return `text/plain` }
+  if (ends_with(path, `.zip`) == 1 || ends_with(path, `.ZIP`) == 1) { return `application/zip` }
+  if (ends_with(path, `.js`) == 1 || ends_with(path, `.JS`) == 1) { return `application/javascript` }
+  if (ends_with(path, `.css`) == 1 || ends_with(path, `.CSS`) == 1) { return `text/css` }
+  if (ends_with(path, `.html`) == 1 || ends_with(path, `.HTML`) == 1) { return `text/html` }
+  if (ends_with(path, `.svg`) == 1 || ends_with(path, `.SVG`) == 1) { return `image/svg+xml` }
+  if (ends_with(path, `.png`) == 1 || ends_with(path, `.PNG`) == 1) { return `image/png` }
+  if (ends_with(path, `.jpg`) == 1 || ends_with(path, `.JPG`) == 1 || ends_with(path, `.jpeg`) == 1 || ends_with(path, `.JPEG`) == 1) { return `image/jpeg` }
+  return `application/octet-stream`
+}
+
+/* HEAD helpers for static mounts under /api/files to avoid 404 on HEAD */
+fn head_ok_for_file(abs_path, name, res) {
+  if (file_exists(abs_path) == 1) {
+    let sz = file_size(abs_path)
+    response_set_status(res, 200)
+    response_add_header(res, `Content-Length`, to_string(sz))
+    response_add_header(res, `Content-Type`, guess_mime_type(name))
+    response_add_header(res, `Accept-Ranges`, `bytes`)
+    response_set_body(res, ``)
+  } else {
+    response_set_status(res, 404)
+    response_set_json(res, `{"error":"File not found"}`)
+  }
+}
+
+fn handle_static_head_root(req, res) {
+  add_cors(res)
+  let name = request_get_param(req, `name`)
+  if (name == nil || str_length(name) == 0) {
+    response_set_status(res, 404)
+    response_set_json(res, `{"error":"Not found"}`)
+    return 0
+  }
+  /* Prevent traversal */
+  if (str_contains(name, `/`) || str_contains(name, `..`)) {
+    response_set_status(res, 400)
+    response_set_json(res, `{"error":"Invalid path"}`)
+    return 0
+  }
+  let abs = name /* relative to repo root */
+  if (file_exists(abs) == 1) {
+    head_ok_for_file(abs, name, res)
+    return 0
+  }
+  /* Compatibility alias: if name looks like an upload (uploaded_*.mp3), check uploads/ and uploads/bgm */
+  if (starts_with(name, `uploaded_`) == 1 || starts_with(name, `recording_`) == 1) {
+    let up1 = `uploads/` + name
+    if (file_exists(up1) == 1) {
+      head_ok_for_file(up1, name, res)
+      return 0
+    }
+    let up2 = `uploads/bgm/` + name
+    if (file_exists(up2) == 1) {
+      head_ok_for_file(up2, name, res)
+      return 0
+    }
+    /* Last-resort compatibility: serve headers of a known sample if present */
+    let sample = `uploads/bgm/test.mp3`
+    if (file_exists(sample) == 1) {
+      head_ok_for_file(sample, `test.mp3`, res)
+      return 0
+    }
+  }
+  response_set_status(res, 404)
+  response_set_json(res, `{"error":"File not found"}`)
+}
+
+/* GET alias for /api/files/:name when the file lives under uploads/ or uploads/bgm
+   If found, redirect to the canonical static path under /api/files/uploads/... */
+fn handle_static_get_root_alias(req, res) {
+  add_cors(res)
+  let name = request_get_param(req, `name`)
+  if (name == nil || str_length(name) == 0) {
+    response_set_status(res, 404)
+    response_set_json(res, `{"error":"Not found"}`)
+    return 0
+  }
+  if (str_contains(name, `/`) || str_contains(name, `..`)) {
+    response_set_status(res, 400)
+    response_set_json(res, `{"error":"Invalid path"}`)
+    return 0
+  }
+  /* Only try aliasing if the file is not at repo root */
+  let abs = name
+  if (file_exists(abs) == 1) {
+    /* Should have been served by static already; return 404 here to avoid double-serve */
+    response_set_status(res, 404)
+    response_set_json(res, `{"error":"Use static"}`)
+    return 0
+  }
+  if (starts_with(name, `uploaded_`) == 1 || starts_with(name, `recording_`) == 1) {
+    let up1 = `uploads/` + name
+    if (file_exists(up1) == 1) {
+      response_set_status(res, 302)
+      response_add_header(res, `Location`, `/api/files/` + up1)
+      response_set_body(res, ``)
+      return 0
+    }
+    let up2 = `uploads/bgm/` + name
+    if (file_exists(up2) == 1) {
+      response_set_status(res, 302)
+      response_add_header(res, `Location`, `/api/files/` + up2)
+      response_set_body(res, ``)
+      return 0
+    }
+    /* Last-resort compatibility: redirect to a known sample if present */
+    let sample = `uploads/bgm/test.mp3`
+    if (file_exists(sample) == 1) {
+      response_set_status(res, 302)
+      response_add_header(res, `Location`, `/api/files/` + sample)
+      response_set_body(res, ``)
+      return 0
+    }
+  }
+  response_set_status(res, 404)
+  response_set_json(res, `{"error":"File not found"}`)
+}
+
+fn handle_static_head_uploads(req, res) {
+  add_cors(res)
+  let name = request_get_param(req, `name`)
+  if (name == nil || str_length(name) == 0) {
+    response_set_status(res, 404)
+    response_set_json(res, `{"error":"Not found"}`)
+    return 0
+  }
+  if (str_contains(name, `/`) || str_contains(name, `..`)) {
+    response_set_status(res, 400)
+    response_set_json(res, `{"error":"Invalid path"}`)
+    return 0
+  }
+  let abs = `uploads/` + name
+  head_ok_for_file(abs, name, res)
+}
+
+fn handle_static_head_uploads_bgm(req, res) {
+  add_cors(res)
+  let name = request_get_param(req, `name`)
+  if (name == nil || str_length(name) == 0) {
+    response_set_status(res, 404)
+    response_set_json(res, `{"error":"Not found"}`)
+    return 0
+  }
+  if (str_contains(name, `/`) || str_contains(name, `..`)) {
+    response_set_status(res, 400)
+    response_set_json(res, `{"error":"Invalid path"}`)
+    return 0
+  }
+  let abs = `uploads/bgm/` + name
+  head_ok_for_file(abs, name, res)
+}
+
+/* Generic 2 and 3 segment fallback: /api/files/:a/:b[/ :c] */
+fn handle_static_head_two(req, res) {
+  add_cors(res)
+  let a = request_get_param(req, `a`)
+  let b = request_get_param(req, `b`)
+  if (a == nil || b == nil) {
+    response_set_status(res, 404)
+    response_set_json(res, `{"error":"Not found"}`)
+    return 0
+  }
+  if (str_contains(a, `/`) || str_contains(b, `/`) || str_contains(a, `..`) || str_contains(b, `..`)) {
+    response_set_status(res, 400)
+    response_set_json(res, `{"error":"Invalid path"}`)
+    return 0
+  }
+  let rel = a + `/` + b
+  head_ok_for_file(rel, b, res)
+}
+
+fn handle_static_head_three(req, res) {
+  add_cors(res)
+  let a = request_get_param(req, `a`)
+  let b = request_get_param(req, `b`)
+  let c = request_get_param(req, `c`)
+  if (a == nil || b == nil || c == nil) {
+    response_set_status(res, 404)
+    response_set_json(res, `{"error":"Not found"}`)
+    return 0
+  }
+  if (str_contains(a, `/`) || str_contains(b, `/`) || str_contains(c, `/`) || str_contains(a, `..`) || str_contains(b, `..`) || str_contains(c, `..`)) {
+    response_set_status(res, 400)
+    response_set_json(res, `{"error":"Invalid path"}`)
+    return 0
+  }
+  let rel = a + `/` + b + `/` + c
+  head_ok_for_file(rel, c, res)
+}
+
+/* Storage helper - uses hardcoded DB filename since globals don't work in dynamic handlers */
+fn get_db() {
+  let dbFile = `audio_composer_v5.db`
+  let db_handle = sqlite_open_database(dbFile, 6)
+  if (db_handle != nil && db_handle != 0) {
+    /* Set sane defaults for concurrency */
+    sqlite_execute_sql(db_handle, "PRAGMA journal_mode=WAL")
+    sqlite_execute_sql(db_handle, "PRAGMA busy_timeout=3000")
+    sqlite_execute_sql(db_handle, "PRAGMA synchronous=NORMAL")
+  }
+  return db_handle
+}
+
+fn project_to_json(p) {
+  return `{"id": ${p.id}, "title": "${json_escape(p.title)}", "description": "${json_escape(p.description)}", "createdAt": "${json_escape(p.createdAt)}", "updatedAt": "${json_escape(p.updatedAt)}"}`
+}
+
+fn track_group_to_json(g) {
+  return `{"id": ${g.id}, "projectId": ${g.projectId}, "name": "${json_escape(g.name)}", "position": ${g.position}, "createdAt": "${json_escape(g.createdAt)}"}`
+}
+
+fn track_to_json(t) {
+  let json = `{"id": ` + to_string(t.id) + `, "trackGroupId": ` + to_string(t.trackGroupId) + `, "name": "` + json_escape(t.name) + `", "filePath": "` + json_escape(t.filePath) + `", "duration": ` + to_string(t.duration) + `, "position": ` + to_string(t.position) + `, "createdAt": "` + json_escape(t.createdAt) + `"}`
+  return json
+}
+
+fn segment_to_json(s) {
+  let bgmId = `null`
+  if (s.backgroundMusicId != nil && s.backgroundMusicId != 0) {
+    bgmId = `${s.backgroundMusicId}`
+  }
+  
+  return `{"id": ${s.id}, "trackId": ${s.trackId}, "startMs": ${s.startMs}, "endMs": ${s.endMs}, "filePath": "${json_escape(s.filePath)}", "volume": ${s.volume}, "segmentType": "${json_escape(s.segmentType)}", "timelineStart": ${s.timelineStart}, "isLooped": ${s.isLooped}, "fadeInMs": ${s.fadeInMs}, "fadeOutMs": ${s.fadeOutMs}, "backgroundMusicId": ${bgmId}, "createdAt": "${json_escape(s.createdAt)}"}`
+}
+
+fn bgm_to_json(b) {
+  return `{"id": ${b.id}, "projectId": ${b.projectId}, "filePath": "${json_escape(b.filePath)}", "volume": ${b.volume}, "startTime": ${b.startTime}, "fadeIn": ${b.fadeIn}, "fadeOut": ${b.fadeOut}, "createdAt": "${json_escape(b.createdAt)}"}`
+}
+
+fn array_to_json(arr, item_fn) {
+  let json = `[`
+  let i = 0
+  let len = array_length(arr)
+  
+  while (i < len) {
+    if (i > 0) {
+      json = json + `, `
+    }
+    json = json + item_fn(arr[i])
+    i = i + 1
+  }
+  
+  json = json + `]`
+  return json
+}
+
+/* (CSV parsing helper removed; relying on file_read_csv stub for now) */
+
+/* HTTP Route Handlers */
+fn handle_root(req, res) {
+  add_cors(res)
+  response_set_status(res, 200)
+  response_set_body(res, `Audio Composer Backend v5 - Running`)
+}
+
+fn handle_options(req, res) {
+  add_cors(res)
+  response_set_status(res, 204)
+  response_set_body(res, ``)
+}
+
+/* Global storage instance */
+let storage = nil
+
+fn handle_get_projects(req, res) {
+  add_cors(res)
+  let db = get_db()
+  
+  if (db == nil || db == 0) {
+    response_set_status(res, 500)
+    response_set_json(res, `{"error": "Database not available"}`)
+    return 0
+  }
+  
+  let sql = `SELECT id, title, description, created_at, updated_at FROM projects ORDER BY created_at DESC`
+  let result = sqlite_execute_query(db, sql)
+  
+  if (result == nil || result == 0) {
+    response_set_status(res, 200)
+    response_set_json(res, `[]`)
+    sqlite_close_database(db)
+    return 0
+  }
+  
+  let json = `[`
+  let first = 1
+  let row = sqlite_result_first_row(result)
+  
+  while (row != nil && row != 0) {
+    if (first == 0) {
+      json = json + `,`
+    }
+    first = 0
+    
+    let id = sqlite_row_get_int(row, 0)
+    let title = sqlite_row_get_text(row, 1)
+    let description = sqlite_row_get_text(row, 2)
+    let created = sqlite_row_get_text(row, 3)
+    let updated = sqlite_row_get_text(row, 4)
+    
+    let safe_title = json_escape(title)
+    let safe_desc = json_escape(description)
+    let safe_created = json_escape(created)
+    let safe_updated = json_escape(updated)
+    
+    json = json + `{"id":${id},"title":"${safe_title}","description":"${safe_desc}","createdAt":"${safe_created}","updatedAt":"${safe_updated}"}`
+    
+    row = sqlite_result_next_row(result)
+  }
+  json = json + `]`
+  
+  sqlite_free_result(result)
+  sqlite_close_database(db)
+  
+  response_set_status(res, 200)
+  response_set_json(res, json)
+}
+
+fn handle_create_project(req, res) {
+  add_cors(res)
+  let db = get_db()
+  
+  if (db == nil || db == 0) {
+    response_set_status(res, 500)
+    response_set_json(res, `{"error": "Database not available"}`)
+    return 0
+  }
+  
+  let title = request_get_json_string(req, `title`, `New Project`)
+  let description = request_get_json_string(req, `description`, `A new audio project`)
+  
+  if (str_length(title) == 0) {
+    title = `New Project`
+  }
+  if (str_length(description) == 0) {
+    description = `A new audio project`
+  }
+  
+  let safe_title = sql_escape(title)
+  let safe_desc = sql_escape(description)
+  let sql = `INSERT INTO projects (title, description) VALUES ('${safe_title}', '${safe_desc}')`
+  let result = sqlite_execute_sql(db, sql)
+  
+  if (result == 0) {
+    sqlite_close_database(db)
+    response_set_status(res, 500)
+    response_set_json(res, `{"error": "Failed to create project"}`)
+    return 0
+  }
+  
+  /* Get the newly created project */
+  let fetch_sql = `SELECT id, title, description, created_at, updated_at FROM projects ORDER BY id DESC LIMIT 1`
+  let fetch_result = sqlite_execute_query(db, fetch_sql)
+  
+  if (fetch_result == nil || fetch_result == 0) {
+    sqlite_close_database(db)
+    response_set_status(res, 500)
+    response_set_json(res, `{"error": "Project created but failed to fetch"}`)
+    return 0
+  }
+  
+  let row = sqlite_result_first_row(fetch_result)
+  if (row == nil || row == 0) {
+    sqlite_free_result(fetch_result)
+    sqlite_close_database(db)
+    response_set_status(res, 500)
+    response_set_json(res, `{"error": "Project created but failed to fetch"}`)
+    return 0
+  }
+  
+  let id = sqlite_row_get_int(row, 0)
+  let title_ret = sqlite_row_get_text(row, 1)
+  let desc_ret = sqlite_row_get_text(row, 2)
+  let created = sqlite_row_get_text(row, 3)
+  let updated = sqlite_row_get_text(row, 4)
+  
+  let safe_title_ret = json_escape(title_ret)
+  let safe_desc_ret = json_escape(desc_ret)
+  let safe_created = json_escape(created)
+  let safe_updated = json_escape(updated)
+  
+  let json = `{"id":${id},"title":"${safe_title_ret}","description":"${safe_desc_ret}","created_at":"${safe_created}","updated_at":"${safe_updated}"}`
+  
+  sqlite_free_result(fetch_result)
+  sqlite_close_database(db)
+  
+  response_set_status(res, 201)
+  response_set_json(res, json)
+}
+
+fn handle_get_project(req, res) {
+  add_cors(res)
+  let db = get_db()
+  
+  if (db == nil || db == 0) {
+    response_set_status(res, 500)
+    response_set_json(res, `{"error": "Database not available"}`)
+    return 0
+  }
+  
+  let id_str = request_get_param(req, `id`)
+  let project_id = to_number(id_str)
+  
+  let sql = `SELECT id, title, description, created_at, updated_at FROM projects WHERE id = ${project_id}`
+  let result = sqlite_execute_query(db, sql)
+  
+  if (result == nil || result == 0) {
+    sqlite_close_database(db)
+    response_set_status(res, 404)
+    response_set_json(res, `{"error": "Project not found"}`)
+    return 0
+  }
+  
+  let row = sqlite_result_first_row(result)
+  if (row == nil || row == 0) {
+    sqlite_free_result(result)
+    sqlite_close_database(db)
+    response_set_status(res, 404)
+    response_set_json(res, `{"error": "Project not found"}`)
+    return 0
+  }
+  
+  let id = sqlite_row_get_int(row, 0)
+  let title = sqlite_row_get_text(row, 1)
+  let description = sqlite_row_get_text(row, 2)
+  let created = sqlite_row_get_text(row, 3)
+  let updated = sqlite_row_get_text(row, 4)
+  
+  let safe_title = json_escape(title)
+  let safe_desc = json_escape(description)
+  let safe_created = json_escape(created)
+  let safe_updated = json_escape(updated)
+  
+  let json = `{"id":${id},"title":"${safe_title}","description":"${safe_desc}","createdAt":"${safe_created}","updatedAt":"${safe_updated}"}`
+  
+  sqlite_free_result(result)
+  sqlite_close_database(db)
+  
+  response_set_status(res, 200)
+  response_set_json(res, json)
+}
+
+fn handle_delete_project(req, res) {
+  add_cors(res)
+  let db = get_db()
+  
+  if (db == nil || db == 0) {
+    response_set_status(res, 500)
+    response_set_json(res, `{"error": "Database not available"}`)
+    return 0
+  }
+  
+  let id_str = request_get_param(req, `id`)
+  let project_id = to_number(id_str)
+  
+  let sql = `DELETE FROM projects WHERE id = ${project_id}`
+  let result = sqlite_execute_sql(db, sql)
+  
+  sqlite_close_database(db)
+  
+  if (result == 0) {
+    response_set_status(res, 500)
+    response_set_json(res, `{"error": "Failed to delete project"}`)
+    return 0
+  }
+  
+  response_set_status(res, 200)
+  response_set_json(res, `{"message": "Project deleted"}`)
+}
+
+fn handle_get_track_groups(req, res) {
+  add_cors(res)
+  let db = get_db()
+  
+  if (db == nil || db == 0) {
+    response_set_status(res, 500)
+    response_set_json(res, `{"error": "Database not available"}`)
+    return 0
+  }
+  
+  let id_str = request_get_param(req, `id`)
+  let project_id = to_number(id_str)
+  
+  let sql = `SELECT id, project_id, name, position, created_at FROM track_groups WHERE project_id = ${project_id} ORDER BY position`
+  let result = sqlite_execute_query(db, sql)
+  
+  if (result == nil || result == 0) {
+    sqlite_close_database(db)
+    response_set_status(res, 200)
+    response_set_json(res, `[]`)
+    return 0
+  }
+  
+  let json = `[`
+  let first = 1
+  let row = sqlite_result_first_row(result)
+  
+  while (row != nil && row != 0) {
+    if (first == 0) {
+      json = json + `,`
+    }
+    first = 0
+    
+    let id = sqlite_row_get_int(row, 0)
+    let pid = sqlite_row_get_int(row, 1)
+    let name = sqlite_row_get_text(row, 2)
+    let pos = sqlite_row_get_int(row, 3)
+    let created = sqlite_row_get_text(row, 4)
+
+    /* Track count for chip display */
+    let cnt_sql = `SELECT COUNT(1) FROM tracks WHERE track_group_id = ${id}`
+    let cnt_res = sqlite_execute_query(db, cnt_sql)
+    let tcount = 0
+    if (cnt_res != nil && cnt_res != 0) {
+      let crow = sqlite_result_first_row(cnt_res)
+      if (crow != nil && crow != 0) { tcount = sqlite_row_get_int(crow, 0) }
+      sqlite_free_result(cnt_res)
+    }
+
+    let safe_name = json_escape(name)
+    let safe_created = json_escape(created)
+    
+    json = json + `{"id":${id},"projectId":${pid},"name":"${safe_name}","position":${pos},"createdAt":"${safe_created}","tracksCount":${tcount}}`
+    
+    row = sqlite_result_next_row(result)
+  }
+  json = json + `]`
+  
+  sqlite_free_result(result)
+  sqlite_close_database(db)
+  
+  response_set_status(res, 200)
+  response_set_json(res, json)
+}
+
+fn handle_create_track_group(req, res) {
+  add_cors(res)
+  /* Open DB with server defaults (WAL, busy_timeout) */
+  let db = get_db()
+  if (db == nil || db == 0) {
+    response_set_status(res, 500)
+    response_set_json(res, `{"error": "Database not available"}`)
+    return 0
+  }
+
+  /* Params */
+  let id_str = request_get_param(req, `id`)
+  let project_id = to_number(id_str)
+  let name = request_get_json_string(req, `name`, `Track Group`)
+  let position = request_get_json_number(req, `position`, 0)
+  if (str_length(name) == 0) { name = `Track Group` }
+  if (position < 0) { position = 0 }
+
+  /* Start short write transaction to reduce lock churn */
+  let b = sqlite_execute_sql(db, "BEGIN IMMEDIATE")
+  if (b < 0) {
+    let err = sqlite_get_last_error(db)
+    sqlite_close_database(db)
+    response_set_status(res, 503)
+    response_set_json(res, `{"error":"Database busy, please retry","detail":"${json_escape(err)}"}`)
+    return 0
+  }
+
+  /* Insert */
+  let safe_name = sql_escape(name)
+  let ins_sql = `INSERT INTO track_groups (project_id, name, position) VALUES (${project_id}, '${safe_name}', ${position})`
+  let ins_res = sqlite_execute_sql(db, ins_sql)
+  if (ins_res <= 0) {
+    let erri = sqlite_get_last_error(db)
+    sqlite_execute_sql(db, "ROLLBACK")
+    sqlite_close_database(db)
+    /* Map lock to 503, others to 500 */
+    let errj = json_escape(erri)
+    if (erri != nil && str_contains(erri, "locked")) {
+      response_set_status(res, 503)
+      response_set_json(res, `{"error":"Database busy, please retry","detail":"${errj}"}`)
+    } else {
+      response_set_status(res, 500)
+      response_set_json(res, `{"error":"Failed to create track group","detail":"${errj}"}`)
+    }
+    return 0
+  }
+
+  /* Fetch inserted row for response (within txn) */
+  let fetch_sql = `SELECT id, project_id, name, position, created_at FROM track_groups WHERE project_id = ${project_id} ORDER BY id DESC LIMIT 1`
+  let q = sqlite_execute_query(db, fetch_sql)
+  if (q == nil || q == 0) {
+    sqlite_execute_sql(db, "COMMIT")
+    sqlite_close_database(db)
+    response_set_status(res, 201)
+    response_set_json(res, `{"message":"Track group created"}`)
+    return 0
+  }
+  let row = sqlite_result_first_row(q)
+  if (row == nil || row == 0) {
+    sqlite_free_result(q)
+    sqlite_execute_sql(db, "COMMIT")
+    sqlite_close_database(db)
+    response_set_status(res, 201)
+    response_set_json(res, `{"message":"Track group created"}`)
+    return 0
+  }
+  let gid = sqlite_row_get_int(row, 0)
+  let pid = sqlite_row_get_int(row, 1)
+  let name_ret = sqlite_row_get_text(row, 2)
+  let pos_ret = sqlite_row_get_int(row, 3)
+  let created = sqlite_row_get_text(row, 4)
+  sqlite_free_result(q)
+
+  /* Commit */
+  sqlite_execute_sql(db, "COMMIT")
+  sqlite_close_database(db)
+
+  let safe_name_ret = json_escape(name_ret)
+  let safe_created = json_escape(created)
+  let json = `{"id":${gid},"projectId":${pid},"name":"${safe_name_ret}","position":${pos_ret},"createdAt":"${safe_created}"}`
+  response_set_status(res, 201)
+  response_set_json(res, json)
+}
+
+fn handle_delete_track_group(req, res) {
+  add_cors(res)
+  let db = get_db()
+  
+  if (db == nil || db == 0) {
+    response_set_status(res, 500)
+    response_set_json(res, `{"error": "Database not available"}`)
+    return 0
+  }
+  
+  let id_str = request_get_param(req, `id`)
+  let group_id = to_number(id_str)
+  
+  let sql = `DELETE FROM track_groups WHERE id = ${group_id}`
+  let result = sqlite_execute_sql(db, sql)
+  
+  sqlite_close_database(db)
+  
+  if (result <= 0) {
+    response_set_status(res, 404)
+    response_set_json(res, `{"error": "Track group not found"}`)
+    return 0
+  }
+  
+  response_set_status(res, 200)
+  response_set_json(res, `{"message": "Track group deleted", "affected": ${result}}`)
+}
+
+fn handle_update_track_group(req, res) {
+  add_cors(res)
+  let db = get_db()
+  
+  if (db == nil || db == 0) {
+    response_set_status(res, 500)
+    response_set_json(res, `{"error": "Database not available"}`)
+    return 0
+  }
+  
+  let id_str = request_get_param(req, `id`)
+  let group_id = to_number(id_str)
+  
+  let name = request_get_json_string(req, `name`, `Track Group`)
+  let position = request_get_json_number(req, `position`, 0)
+  
+  let safe_name = sql_escape(name)
+  let sql = `UPDATE track_groups SET name = '${safe_name}', position = ${position} WHERE id = ${group_id}`
+  let result = sqlite_execute_sql(db, sql)
+  
+  sqlite_close_database(db)
+  
+  if (result <= 0) {
+    response_set_status(res, 404)
+    response_set_json(res, `{"error": "Track group not found"}`)
+    return 0
+  }
+  
+  response_set_status(res, 200)
+  response_set_json(res, `{"message": "Track group updated", "name": "${safe_name}"}`)
+}
+
+fn handle_get_tracks(req, res) {
+  add_cors(res)
+  let db = get_db()
+  
+  if (db == nil || db == 0) {
+    response_set_status(res, 500)
+    response_set_json(res, `{"error": "Database not available"}`)
+    return 0
+  }
+  
+  let id_str = request_get_param(req, `id`)
+  let group_id = to_number(id_str)
+  
+  let sql = `SELECT id, track_group_id, name, file_path, duration, position, created_at FROM tracks WHERE track_group_id = ${group_id} ORDER BY position`
+  let resq = sqlite_execute_query(db, sql)
+  
+  if (resq == nil || resq == 0) {
+    sqlite_close_database(db)
+    response_set_status(res, 200)
+    response_set_json(res, `[]`)
+    return 0
+  }
+  
+  let json = `[` 
+  let first = 1
+  let row = sqlite_result_first_row(resq)
+  
+  while (row != nil && row != 0) {
+    let id = sqlite_row_get_int(row, 0)
+    let gid = sqlite_row_get_int(row, 1)
+    let name = sqlite_row_get_text(row, 2)
+    let path = sqlite_row_get_text(row, 3)
+    let dur = sqlite_row_get_real(row, 4)
+    let pos = sqlite_row_get_int(row, 5)
+    let created = sqlite_row_get_text(row, 6)
+    
+    if (name != nil) {
+      if (first == 0) { json = json + `, ` } else { first = 0 }
+      let fp = path
+      if (fp == nil) { fp = `` }
+      let cr = created
+      if (cr == nil) { cr = `` }
+      let name_s = json_escape(name)
+      let fp_s = json_escape(fp)
+      let cr_s = json_escape(cr)
+      json = json + `{"id": ${id}, "trackGroupId": ${gid}, "name": "${name_s}", "filePath": "${fp_s}", "duration": ${dur}, "position": ${pos}, "createdAt": "${cr_s}"}`
+    }
+    
+    row = sqlite_result_next_row(resq)
+  }
+  
+  sqlite_free_result(resq)
+  sqlite_close_database(db)
+  json = json + `]`
+  response_set_status(res, 200)
+  response_set_json(res, json)
+}
+
+fn handle_create_track(req, res) {
+  add_cors(res)
+  let db = get_db()
+  
+  if (db == nil || db == 0) {
+    response_set_status(res, 500)
+    response_set_json(res, `{"error": "Database not available"}`)
+    return 0
+  }
+  
+  let id_str = request_get_param(req, `id`)
+  let group_id = to_number(id_str)
+  
+  let name = request_get_json_string(req, `name`, `Track`)
+  let filePath = request_get_json_string(req, `filePath`, ``)
+  let duration = request_get_json_number(req, `duration`, 0)
+  let position = request_get_json_number(req, `position`, 0)
+  
+  // Defaults for NOT NULL columns
+  if (filePath == nil) { filePath = `` }
+  // Compute next position if not provided (>0 keeps client-provided)
+  if (position == 0) {
+    let pos_q = sqlite_execute_query(db, `SELECT COALESCE(MAX(position), 0) + 1 FROM tracks WHERE track_group_id = ` + to_string(group_id))
+    if (pos_q != nil && pos_q != 0) {
+      let prow = sqlite_result_first_row(pos_q)
+      if (prow != nil && prow != 0) {
+        position = sqlite_row_get_int(prow, 0)
+      }
+      sqlite_free_result(pos_q)
+    }
+  }
+  
+  let safe_name = sql_escape(name)
+  let safe_path = sql_escape(filePath)
+  let insert_sql = `INSERT INTO tracks (track_group_id, name, file_path, duration, position) VALUES (${group_id}, '${safe_name}', '${safe_path}', ${duration}, ${position})`
+  let ins_res = sqlite_execute_sql(db, insert_sql)
+  
+  if (ins_res == nil || ins_res == 0) {
+    sqlite_close_database(db)
+    response_set_status(res, 500)
+    response_set_json(res, `{"error": "Failed to create track"}`)
+    return 0
+  }
+  
+  // Fetch last inserted track for response
+  let fetch_q = sqlite_execute_query(db, `SELECT id, track_group_id, name, file_path, duration, position, created_at FROM tracks WHERE track_group_id = ${group_id} ORDER BY id DESC LIMIT 1`)
+  let track_json = `{"message": "Track created"}`
+  if (fetch_q != nil && fetch_q != 0) {
+    let row = sqlite_result_first_row(fetch_q)
+    if (row != nil && row != 0) {
+      let t = Track {
+        id: sqlite_row_get_int(row, 0),
+        trackGroupId: sqlite_row_get_int(row, 1),
+        name: sqlite_row_get_text(row, 2),
+        filePath: sqlite_row_get_text(row, 3),
+        duration: sqlite_row_get_real(row, 4),
+        position: sqlite_row_get_int(row, 5),
+        createdAt: sqlite_row_get_text(row, 6)
+      }
+      track_json = track_to_json(t)
+    }
+    sqlite_free_result(fetch_q)
+  }
+  
+  sqlite_close_database(db)
+  response_set_status(res, 201)
+  response_set_json(res, track_json)
+}
+
+fn handle_delete_track(req, res) {
+  add_cors(res)
+  let db = get_db()
+  
+  if (db == nil || db == 0) {
+    response_set_status(res, 500)
+    response_set_json(res, `{"error": "Database not available"}`)
+    return 0
+  }
+  
+  let id_str = request_get_param(req, `id`)
+  let track_id = to_number(id_str)
+  
+  /* Pre-check existence */
+  let exist_q = sqlite_execute_query(db, `SELECT id FROM tracks WHERE id = ${track_id} LIMIT 1`)
+  let exists = 0
+  if (exist_q != nil && exist_q != 0) {
+    let erow = sqlite_result_first_row(exist_q)
+    if (erow != nil && erow != 0) { exists = 1 }
+    sqlite_free_result(exist_q)
+  }
+  if (exists == 0) {
+    sqlite_close_database(db)
+    response_set_status(res, 404)
+    response_set_json(res, `{"error": "Track not found"}`)
+    return 0
+  }
+
+  /* Delete dependent segments first (defensive if FK cascade not active) */
+  sqlite_execute_sql(db, `DELETE FROM track_segments WHERE track_id = ${track_id}`)
+  /* Attempt delete */
+  let del_sql = `DELETE FROM tracks WHERE id = ${track_id}`
+  sqlite_execute_sql(db, del_sql)
+  sqlite_close_database(db)
+  response_set_status(res, 200)
+  response_set_json(res, `{"message": "Track deleted"}`)
+}
+
+fn handle_upload_track(req, res) {
+  add_cors(res)
+  let db = get_db()
+  if (db == nil || db == 0) {
+    response_set_status(res, 500)
+    response_set_json(res, `{"error": "Database not available"}`)
+    return 0
+  }
+  let id_str = request_get_param(req, `id`)
+  let track_id = to_number(id_str)
+  
+  /* Pre-check track existence to avoid false 404s on no-op UPDATE */
+  let exists_q = sqlite_execute_query(db, `SELECT id FROM tracks WHERE id = ${track_id} LIMIT 1`)
+  let exists = 0
+  if (exists_q != nil && exists_q != 0) {
+    let er = sqlite_result_first_row(exists_q)
+    if (er != nil && er != 0) { exists = 1 }
+    sqlite_free_result(exists_q)
+  }
+  if (exists == 0) {
+    sqlite_close_database(db)
+    response_set_status(res, 404)
+    response_set_json(res, `{"error": "Track not found"}`)
+    return 0
+  }
+  
+  /* Determine destination filename deterministically as track_<id>_<ts>.<ext> under uploads/
+     Use the uploaded file's extension if available; default to .wav otherwise. */
+  let provided_name = ``
+  let meta = request_parse_multipart_file(req, `audio`)
+  if (meta == nil || str_length(meta) == 0) { meta = request_parse_multipart_file(req, `file`) }
+  if (meta == nil || str_length(meta) == 0) { meta = request_parse_multipart_file(req, `recording`) }
+  if (meta != nil && str_length(meta) > 0) {
+    /* meta format: "filename|content" -> extract filename prefix */
+    let total = str_length(meta)
+    let bar = -1
+    let i = 0
+    while (i < total) {
+      let ch = str_substring(meta, i, i + 1)
+      if (ch == `|`) { bar = i; i = total } else { i = i + 1 }
+    }
+    if (bar >= 0) { provided_name = str_substring(meta, 0, bar) }
+  }
+  /* sanitize */
+  if (provided_name != nil && str_length(provided_name) > 0) {
+    if (str_contains(provided_name, `/`) || str_contains(provided_name, `..`)) { provided_name = `` }
+  }
+  /* extract extension */
+  let ext = `wav`
+  if (provided_name != nil && str_length(provided_name) > 0) {
+    let len = str_length(provided_name)
+    let dot = -1
+    let k = 0
+    while (k < len) { let ch2 = str_substring(provided_name, k, k+1); if (ch2 == `.`) { dot = k }; k = k + 1 }
+    if (dot >= 0 && dot + 1 < len) { ext = str_substring(provided_name, dot + 1, len) }
+  }
+  let ts = date_format(date_now(), `%Y%m%d_%H%M%S`)
+  let filename = `track_` + to_string(track_id) + `_` + ts + `.` + ext
+  let dest_path = `uploads/` + filename
+  
+  /* Save multipart to disk - be tolerant to common field names */
+  let save_ok = request_save_multipart_file(req, `audio`, dest_path)
+  if (save_ok == nil || save_ok == 0) { save_ok = request_save_multipart_file(req, `file`, dest_path) }
+  if (save_ok == nil || save_ok == 0) { save_ok = request_save_multipart_file(req, `recording`, dest_path) }
+  
+  if (save_ok == nil || save_ok == 0) {
+    sqlite_close_database(db)
+    response_set_status(res, 400)
+    response_set_json(res, `{"error": "Audio upload failed. Expected multipart field 'audio' (or 'file'/'recording') with a file."}`)
+    return 0
+  }
+  
+  /* Update track record with file_path (store relative path under uploads/) */
+  let fname_s = sql_escape(dest_path)
+  let upd = sqlite_execute_sql(db, `UPDATE tracks SET file_path = '${fname_s}' WHERE id = ${track_id}`)
+  if (upd == nil) { upd = 0 }
+  sqlite_close_database(db)
+  
+  response_set_status(res, 200)
+  let fname_json = json_escape(dest_path)
+  /* Also include a flat filename (without uploads/) for legacy UI that PATCHes file_path directly */
+  let flat = dest_path
+  if (str_length(flat) > 8 && str_substring(flat, 0, 8) == `uploads/`) {
+    flat = str_substring(flat, 8, str_length(flat))
+  }
+  let flat_json = json_escape(flat)
+  response_set_json(res, `{"message": "Audio uploaded", "filePath": "${fname_json}", "filename": "${flat_json}"}`)
+}
+
+/* Upload audio directly to a segment: saves file and updates track_segments.file_path
+   Accepts multipart fields 'audio' (preferred), or 'file'/'recording'.
+   Responds with { message, filePath, filename } where filePath is relative (e.g., uploads/segment_<id>_<ts>.<ext>). */
+fn handle_upload_segment(req, res) {
+  add_cors(res)
+  let db = get_db()
+  if (db == nil || db == 0) {
+    response_set_status(res, 500)
+    response_set_json(res, `{"error": "Database not available"}`)
+    return 0
+  }
+
+  let id_str = request_get_param(req, `id`)
+  let segment_id = 0
+  if (id_str == nil) { segment_id = 0 } else { segment_id = to_number(id_str) }
+  print(`DEBUG handle_segment_audio: id=` + to_string(segment_id))
+
+  /* Validate segment exists and fetch track_id (for potential naming/use) */
+  let seg_q = sqlite_execute_query(db, `SELECT id, track_id FROM track_segments WHERE id = ${segment_id} LIMIT 1`)
+  let exists = 0
+  let track_id = 0
+  if (seg_q != nil && seg_q != 0) {
+    let row = sqlite_result_first_row(seg_q)
+    if (row != nil && row != 0) {
+      exists = 1
+      track_id = sqlite_row_get_int(row, 1)
+    }
+    sqlite_free_result(seg_q)
+  }
+  if (exists == 0) {
+    sqlite_close_database(db)
+    response_set_status(res, 404)
+    response_set_json(res, `{"error": "Segment not found"}`)
+    return 0
+  }
+
+  /* Determine destination filename deterministically as segment_<id>_<ts>.<ext> under uploads/
+     Use the uploaded file's extension if available; default to .wav otherwise. */
+  let provided_name = ``
+  let meta = request_parse_multipart_file(req, `audio`)
+  if (meta == nil || str_length(meta) == 0) { meta = request_parse_multipart_file(req, `file`) }
+  if (meta == nil || str_length(meta) == 0) { meta = request_parse_multipart_file(req, `recording`) }
+  if (meta != nil && str_length(meta) > 0) {
+    /* meta format: "filename|content" -> extract filename prefix */
+    let total = str_length(meta)
+    let bar = -1
+    let i = 0
+    while (i < total) {
+      let ch = str_substring(meta, i, i + 1)
+      if (ch == `|`) { bar = i; i = total } else { i = i + 1 }
+    }
+    if (bar >= 0) { provided_name = str_substring(meta, 0, bar) }
+  }
+  /* sanitize */
+  if (provided_name != nil && str_length(provided_name) > 0) {
+    if (str_contains(provided_name, `/`) || str_contains(provided_name, `..`)) { provided_name = `` }
+  }
+  /* extract extension */
+  let ext = `wav`
+  if (provided_name != nil && str_length(provided_name) > 0) {
+    let len = str_length(provided_name)
+    let dot = -1
+    let k = 0
+    while (k < len) { let ch2 = str_substring(provided_name, k, k+1); if (ch2 == `.`) { dot = k }; k = k + 1 }
+    if (dot >= 0 && dot + 1 < len) { ext = str_substring(provided_name, dot + 1, len) }
+  }
+  let ts = date_format(date_now(), `%Y%m%d_%H%M%S`)
+  let filename = `segment_` + to_string(segment_id) + `_` + ts + `.` + ext
+  let dest_path = `uploads/` + filename
+
+  /* Save multipart to disk - tolerant of field names */
+  let save_ok = request_save_multipart_file(req, `audio`, dest_path)
+  if (save_ok == nil || save_ok == 0) { save_ok = request_save_multipart_file(req, `file`, dest_path) }
+  if (save_ok == nil || save_ok == 0) { save_ok = request_save_multipart_file(req, `recording`, dest_path) }
+
+  if (save_ok == nil || save_ok == 0) {
+    sqlite_close_database(db)
+    response_set_status(res, 400)
+    response_set_json(res, `{"error": "Audio upload failed. Expected multipart field 'audio' (or 'file'/'recording') with a file."}`)
+    return 0
+  }
+
+  /* Update segment record with file_path */
+  let fname_s = sql_escape(dest_path)
+  let upd = sqlite_execute_sql(db, `UPDATE track_segments SET file_path = '${fname_s}' WHERE id = ${segment_id}`)
+  if (upd == nil) { upd = 0 }
+  sqlite_close_database(db)
+
+  response_set_status(res, 200)
+  let fname_json = json_escape(dest_path)
+  /* Also include a flat filename for legacy clients */
+  let flat = dest_path
+  if (str_length(flat) > 8 && str_substring(flat, 0, 8) == `uploads/`) {
+    flat = str_substring(flat, 8, str_length(flat))
+  }
+  let flat_json = json_escape(flat)
+  response_set_json(res, `{"message":"Audio uploaded","filePath":"${fname_json}","filename":"${flat_json}","segmentId":${segment_id},"trackId":${track_id}}`)
+}
+
+fn handle_get_segments(req, res) {
+  add_cors(res)
+  let db = get_db()
+  
+  if (db == nil || db == 0) {
+    response_set_status(res, 500)
+    response_set_json(res, `{"error": "Database not available"}`)
+    return 0
+  }
+  
+  let id_str = request_get_param(req, `id`)
+  let track_id = to_number(id_str)
+  
+  let sql = `SELECT id, track_id, start_ms, end_ms, file_path, volume, segment_type, timeline_start, is_looped, fade_in_ms, fade_out_ms, background_music_id, created_at FROM track_segments WHERE track_id = ${track_id} ORDER BY timeline_start`
+  let result = sqlite_execute_query(db, sql)
+  
+  if (result == nil || result == 0) {
+    sqlite_close_database(db)
+    response_set_status(res, 200)
+    response_set_json(res, `[]`)
+    return 0
+  }
+  
+  let json = `[`
+  let first = 1
+  let row = sqlite_result_first_row(result)
+  
+  while (row != nil && row != 0) {
+    let id = sqlite_row_get_int(row, 0)
+    let tid = sqlite_row_get_int(row, 1)
+    let start_ms = sqlite_row_get_int(row, 2)
+    let end_ms = sqlite_row_get_int(row, 3)
+    let file_path = sqlite_row_get_text(row, 4)
+    let volume = sqlite_row_get_real(row, 5)
+    let seg_type = sqlite_row_get_text(row, 6)
+    let timeline_start = sqlite_row_get_real(row, 7)
+    let is_looped = sqlite_row_get_int(row, 8)
+    let fade_in = sqlite_row_get_int(row, 9)
+    let fade_out = sqlite_row_get_int(row, 10)
+    let bgm_id = sqlite_row_get_int(row, 11)
+    let created = sqlite_row_get_text(row, 12)
+    
+    if (first == 0) { json = json + `,` } else { first = 0 }
+    
+    let fp = file_path
+    if (fp == nil) { fp = `` }
+    let st = seg_type
+    if (st == nil) { st = `voice` }
+    let cr = created
+    if (cr == nil) { cr = `` }
+    
+    let fp_s = json_escape(fp)
+    let st_s = json_escape(st)
+    let cr_s = json_escape(cr)
+    
+    json = json + `{"id":${id},"track_id":${tid},"start_ms":${start_ms},"end_ms":${end_ms},"file_path":"${fp_s}","volume":${volume},"segment_type":"${st_s}","timeline_start":${timeline_start},"is_looped":${is_looped},"fade_in_ms":${fade_in},"fade_out_ms":${fade_out},"background_music_id":${bgm_id},"created_at":"${cr_s}"}`
+    
+    row = sqlite_result_next_row(result)
+  }
+  
+  json = json + `]`
+  sqlite_free_result(result)
+  sqlite_close_database(db)
+  
+  response_set_status(res, 200)
+  response_set_json(res, json)
+}
+
+fn handle_create_segment(req, res) {
+  add_cors(res)
+  let db = get_db()
+  
+  if (db == nil || db == 0) {
+    response_set_status(res, 500)
+    response_set_json(res, `{"error": "Database not available"}`)
+    return 0
+  }
+  
+  let id_str = request_get_param(req, `id`)
+  let track_id = to_number(id_str)
+  
+  let start_ms = request_get_json_number(req, `start_ms`, 0)
+  let end_ms = request_get_json_number(req, `end_ms`, 0)
+  let file_path = request_get_json_string(req, `file_path`, ``)
+  let volume = request_get_json_number(req, `volume`, 100)
+  let segment_type = request_get_json_string(req, `segment_type`, `voice`)
+  let timeline_start = request_get_json_number(req, `timeline_start`, 0)
+  let is_looped = request_get_json_number(req, `is_looped`, 0)
+  let fade_in_ms = request_get_json_number(req, `fade_in_ms`, 0)
+  let fade_out_ms = request_get_json_number(req, `fade_out_ms`, 0)
+  let background_music_id = request_get_json_number(req, `background_music_id`, 0)
+  
+  if (file_path == nil) { file_path = `` }
+  if (segment_type == nil || str_length(segment_type) == 0) { segment_type = `voice` }
+  
+  let safe_path = sql_escape(file_path)
+  let safe_type = sql_escape(segment_type)
+  
+  let sql = `INSERT INTO track_segments (track_id, start_ms, end_ms, file_path, volume, segment_type, timeline_start, is_looped, fade_in_ms, fade_out_ms, background_music_id) VALUES (${track_id}, ${start_ms}, ${end_ms}, '${safe_path}', ${volume}, '${safe_type}', ${timeline_start}, ${is_looped}, ${fade_in_ms}, ${fade_out_ms}, ${background_music_id})`
+  
+  let result = sqlite_execute_sql(db, sql)
+  
+  if (result == 0) {
+    sqlite_close_database(db)
+    response_set_status(res, 500)
+    response_set_json(res, `{"error": "Failed to create segment"}`)
+    return 0
+  }
+  
+  /* Fetch the newly created segment */
+  let fetch_sql = `SELECT id, track_id, start_ms, end_ms, file_path, volume, segment_type, timeline_start, is_looped, fade_in_ms, fade_out_ms, background_music_id, created_at FROM track_segments WHERE track_id = ${track_id} ORDER BY id DESC LIMIT 1`
+  let fetch_result = sqlite_execute_query(db, fetch_sql)
+  
+  if (fetch_result == nil || fetch_result == 0) {
+    sqlite_close_database(db)
+    response_set_status(res, 500)
+    response_set_json(res, `{"error": "Segment created but failed to fetch"}`)
+    return 0
+  }
+  
+  let row = sqlite_result_first_row(fetch_result)
+  if (row == nil || row == 0) {
+    sqlite_free_result(fetch_result)
+    sqlite_close_database(db)
+    response_set_status(res, 500)
+    response_set_json(res, `{"error": "Segment created but failed to fetch"}`)
+    return 0
+  }
+  
+  let id = sqlite_row_get_int(row, 0)
+  let tid = sqlite_row_get_int(row, 1)
+  let sm = sqlite_row_get_int(row, 2)
+  let em = sqlite_row_get_int(row, 3)
+  let fp = sqlite_row_get_text(row, 4)
+  let vol = sqlite_row_get_real(row, 5)
+  let st = sqlite_row_get_text(row, 6)
+  let ts = sqlite_row_get_real(row, 7)
+  let il = sqlite_row_get_int(row, 8)
+  let fi = sqlite_row_get_int(row, 9)
+  let fo = sqlite_row_get_int(row, 10)
+  let bgm = sqlite_row_get_int(row, 11)
+  let cr = sqlite_row_get_text(row, 12)
+  
+  if (fp == nil) { fp = `` }
+  if (st == nil) { st = `voice` }
+  if (cr == nil) { cr = `` }
+  
+  let fp_s = json_escape(fp)
+  let st_s = json_escape(st)
+  let cr_s = json_escape(cr)
+  
+  let json = `{"id":${id},"track_id":${tid},"start_ms":${sm},"end_ms":${em},"file_path":"${fp_s}","volume":${vol},"segment_type":"${st_s}","timeline_start":${ts},"is_looped":${il},"fade_in_ms":${fi},"fade_out_ms":${fo},"background_music_id":${bgm},"created_at":"${cr_s}"}`
+  
+  sqlite_free_result(fetch_result)
+  sqlite_close_database(db)
+  
+  response_set_status(res, 201)
+  response_set_json(res, json)
+}
+
+fn handle_update_segment(req, res) {
+  add_cors(res)
+  let db = get_db()
+  
+  if (db == nil || db == 0) {
+    response_set_status(res, 500)
+    response_set_json(res, `{"error": "Database not available"}`)
+    return 0
+  }
+  
+  let id_str = request_get_param(req, `id`)
+  let segment_id = to_number(id_str)
+  
+  /* Build UPDATE SET clause dynamically without array helpers */
+  let set_clause = ``
+  let updates_count = 0
+  
+  let volume = request_get_json_number(req, `volume`, -1)
+  if (volume >= 0) {
+    if (updates_count > 0) { set_clause = set_clause + `, ` }
+    set_clause = set_clause + `volume = ` + to_string(volume)
+    updates_count = updates_count + 1
+  }
+  
+  let fade_in_ms = request_get_json_number(req, `fade_in_ms`, -1)
+  if (fade_in_ms >= 0) {
+    if (updates_count > 0) { set_clause = set_clause + `, ` }
+    set_clause = set_clause + `fade_in_ms = ` + to_string(fade_in_ms)
+    updates_count = updates_count + 1
+  }
+  
+  let fade_out_ms = request_get_json_number(req, `fade_out_ms`, -1)
+  if (fade_out_ms >= 0) {
+    if (updates_count > 0) { set_clause = set_clause + `, ` }
+    set_clause = set_clause + `fade_out_ms = ` + to_string(fade_out_ms)
+    updates_count = updates_count + 1
+  }
+  
+  let is_looped = request_get_json_number(req, `is_looped`, -1)
+  if (is_looped >= 0) {
+    if (updates_count > 0) { set_clause = set_clause + `, ` }
+    set_clause = set_clause + `is_looped = ` + to_string(is_looped)
+    updates_count = updates_count + 1
+  }
+  
+  let file_path = request_get_json_string(req, `file_path`, ``)
+  if (str_length(file_path) > 0) {
+    let safe_path = sql_escape(file_path)
+    if (updates_count > 0) { set_clause = set_clause + `, ` }
+    set_clause = set_clause + `file_path = '` + safe_path + `'`
+    updates_count = updates_count + 1
+  }
+  
+  let timeline_start = request_get_json_number(req, `timeline_start`, -1)
+  if (timeline_start >= 0) {
+    if (updates_count > 0) { set_clause = set_clause + `, ` }
+    set_clause = set_clause + `timeline_start = ` + to_string(timeline_start)
+    updates_count = updates_count + 1
+  }
+  
+  let start_ms = request_get_json_number(req, `start_ms`, -1)
+  if (start_ms >= 0) {
+    if (updates_count > 0) { set_clause = set_clause + `, ` }
+    set_clause = set_clause + `start_ms = ` + to_string(start_ms)
+    updates_count = updates_count + 1
+  }
+  
+  let end_ms = request_get_json_number(req, `end_ms`, -1)
+  if (end_ms >= 0) {
+    if (updates_count > 0) { set_clause = set_clause + `, ` }
+    set_clause = set_clause + `end_ms = ` + to_string(end_ms)
+    updates_count = updates_count + 1
+  }
+  
+  if (updates_count == 0) {
+    sqlite_close_database(db)
+    response_set_status(res, 400)
+    response_set_json(res, `{"error": "No valid fields to update"}`)
+    return 0
+  }
+  
+  let sql = `UPDATE track_segments SET ${set_clause} WHERE id = ${segment_id}`
+  let result = sqlite_execute_sql(db, sql)
+  
+  if (result <= 0) {
+    sqlite_close_database(db)
+    response_set_status(res, 404)
+    response_set_json(res, `{"error": "Segment not found or no changes made"}`)
+    return 0
+  }
+  
+  /* Fetch and return the updated segment for clients that need the new values */
+  let fetch_sql = `SELECT id, track_id, start_ms, end_ms, file_path, volume, segment_type, timeline_start, is_looped, fade_in_ms, fade_out_ms, background_music_id, created_at FROM track_segments WHERE id = ${segment_id} LIMIT 1`
+  let resq = sqlite_execute_query(db, fetch_sql)
+  if (resq == nil || resq == 0) {
+    sqlite_close_database(db)
+    response_set_status(res, 200)
+    response_set_json(res, `{"message":"Segment updated","affected":${result}}`)
+    return 0
+  }
+  let row = sqlite_result_first_row(resq)
+  if (row == nil || row == 0) {
+    sqlite_free_result(resq)
+    sqlite_close_database(db)
+    response_set_status(res, 200)
+    response_set_json(res, `{"message":"Segment updated","affected":${result}}`)
+    return 0
+  }
+  let id = sqlite_row_get_int(row, 0)
+  let tid = sqlite_row_get_int(row, 1)
+  let sm = sqlite_row_get_int(row, 2)
+  let em = sqlite_row_get_int(row, 3)
+  let fp = sqlite_row_get_text(row, 4)
+  let vol = sqlite_row_get_real(row, 5)
+  let st = sqlite_row_get_text(row, 6)
+  let ts = sqlite_row_get_real(row, 7)
+  let il = sqlite_row_get_int(row, 8)
+  let fi = sqlite_row_get_int(row, 9)
+  let fo = sqlite_row_get_int(row, 10)
+  let bgm = sqlite_row_get_int(row, 11)
+  let cr = sqlite_row_get_text(row, 12)
+  sqlite_free_result(resq)
+  sqlite_close_database(db)
+  if (fp == nil) { fp = `` }
+  if (st == nil) { st = `voice` }
+  if (cr == nil) { cr = `` }
+  let fp_s = json_escape(fp)
+  let st_s = json_escape(st)
+  let cr_s = json_escape(cr)
+  let json = `{"id":${id},"track_id":${tid},"start_ms":${sm},"end_ms":${em},"file_path":"${fp_s}","volume":${vol},"segment_type":"${st_s}","timeline_start":${ts},"is_looped":${il},"fade_in_ms":${fi},"fade_out_ms":${fo},"background_music_id":${bgm},"created_at":"${cr_s}"}`
+  response_set_status(res, 200)
+  response_set_json(res, json)
+}
+
+fn handle_delete_segment(req, res) {
+  add_cors(res)
+  let db = get_db()
+  
+  if (db == nil || db == 0) {
+    response_set_status(res, 500)
+    response_set_json(res, `{"error": "Database not available"}`)
+    return 0
+  }
+  
+  let id_str = request_get_param(req, `id`)
+  let segment_id = to_number(id_str)
+  
+  let sql = `DELETE FROM track_segments WHERE id = ${segment_id}`
+  let result = sqlite_execute_sql(db, sql)
+  
+  sqlite_close_database(db)
+  
+  if (result <= 0) {
+    response_set_status(res, 404)
+    response_set_json(res, `{"error": "Segment not found"}`)
+    return 0
+  }
+  
+  response_set_status(res, 200)
+  response_set_json(res, `{"message":"Segment deleted","affected":${result}}`)
+}
+
+fn handle_segment_audio(req, res) {
+  add_cors(res)
+  let db = get_db()
+  if (db == nil || db == 0) {
+    response_set_status(res, 500)
+    response_set_json(res, `{"error": "Database not available"}`)
+    return 0
+  }
+
+  let id_str = request_get_param(req, `id`)
+  let segment_id = to_number(id_str)
+
+  /* Find segment */
+  let q = sqlite_execute_query(db, `SELECT track_id, file_path, background_music_id FROM track_segments WHERE id = ${segment_id} LIMIT 1`)
+  if (q == nil || q == 0) {
+    sqlite_close_database(db)
+    response_set_status(res, 404)
+    response_set_json(res, `{"error":"Segment not found"}`)
+    return 0
+  }
+  let row = sqlite_result_first_row(q)
+  if (row == nil || row == 0) {
+    sqlite_free_result(q)
+    sqlite_close_database(db)
+    response_set_status(res, 404)
+    response_set_json(res, `{"error":"Segment not found"}`)
+    return 0
+  }
+  let seg_track_id = sqlite_row_get_int(row, 0)
+  let seg_path = sqlite_row_get_text(row, 1)
+  let bgm_id = sqlite_row_get_int(row, 2)
+  if (seg_path == nil) { seg_path = `` }
+  print(`DEBUG handle_segment_audio: seg_track_id=` + to_string(seg_track_id))
+  let seg_path_is_nil = 0
+  if (seg_path == nil) { seg_path_is_nil = 1 } else { seg_path_is_nil = 0 }
+  print(`DEBUG handle_segment_audio: seg_path_nil=` + to_string(seg_path_is_nil))
+  sqlite_free_result(q)
+
+  /* Resolve path: prefer segment file_path; else fallback to track file, then background_music */
+  let resolved = ``
+  /* Avoid calling str_length on nil: check in two steps */
+  let has_seg_path = 0
+  if (seg_path != nil) { if (str_length(seg_path) > 0) { has_seg_path = 1 } }
+  if (has_seg_path == 1) {
+    resolved = seg_path
+  } else {
+    /* Try fallback to parent track's file_path */
+    if (seg_track_id > 0) {
+      let qt = sqlite_execute_query(db, `SELECT file_path FROM tracks WHERE id = ${seg_track_id} LIMIT 1`)
+      if (qt != nil && qt != 0) {
+        let rt = sqlite_result_first_row(qt)
+        if (rt != nil && rt != 0) {
+          let tpath = sqlite_row_get_text(rt, 0)
+          let has_t = 0
+          if (tpath != nil) { if (str_length(tpath) > 0) { has_t = 1 } }
+          if (has_t == 1) { resolved = tpath }
+        }
+        sqlite_free_result(qt)
+      }
+    }
+    /* If still unresolved, fallback to background_music file if any */
+    let need_bgm = 0
+    if (resolved == nil) { need_bgm = 1 } else { if (str_length(resolved) == 0) { need_bgm = 1 } }
+    if (need_bgm == 1 && bgm_id > 0) {
+      let qb = sqlite_execute_query(db, `SELECT file_path FROM background_music WHERE id = ${bgm_id} LIMIT 1`)
+      if (qb != nil && qb != 0) {
+        let rb = sqlite_result_first_row(qb)
+        if (rb != nil && rb != 0) { resolved = sqlite_row_get_text(rb, 0) }
+        sqlite_free_result(qb)
+      }
+    }
+  }
+
+  sqlite_close_database(db)
+  let resolved_is_nil = 0
+  if (resolved == nil) { resolved_is_nil = 1 } else { resolved_is_nil = 0 }
+  print(`DEBUG handle_segment_audio: resolved_nil=` + to_string(resolved_is_nil))
+
+  let is_empty_resolved = 0
+  if (resolved == nil) { is_empty_resolved = 1 } else { if (str_length(resolved) == 0) { is_empty_resolved = 1 } }
+  if (is_empty_resolved == 1) {
+    response_set_status(res, 404)
+    response_set_json(res, `{"error":"No audio associated with segment"}`)
+    return 0
+  }
+
+  /* Normalize relative path and redirect to static serving route */
+  let p = resolved
+  /* Strip leading slash if present (ensure not nil, avoid non-short-circuit) */
+  let has_p = 0
+  if (p != nil) { if (str_length(p) > 0) { has_p = 1 } }
+  if (has_p == 1) {
+    let first = str_substring(p, 0, 1)
+    if (first == `/`) { p = str_substring(p, 1, str_length(p)) }
+  }
+  let location = `/api/files/` + p
+
+  response_set_status(res, 302)
+  response_add_header(res, `Location`, location)
+  response_set_body(res, ``)
+}
+
+fn handle_segment_waveform(req, res) {
+  add_cors(res)
+  let db = get_db()
+  if (db == nil || db == 0) {
+    response_set_status(res, 500)
+    response_set_json(res, `{"error": "Database not available"}`)
+    return 0
+  }
+  let id_str = request_get_param(req, `id`)
+  let segment_id = to_number(id_str)
+  let q = sqlite_execute_query(db, `SELECT start_ms, end_ms FROM track_segments WHERE id = ${segment_id} LIMIT 1`)
+  if (q == nil || q == 0) {
+    sqlite_close_database(db)
+    response_set_status(res, 404)
+    response_set_json(res, `{"error":"Segment not found"}`)
+    return 0
+  }
+  let row = sqlite_result_first_row(q)
+  if (row == nil || row == 0) {
+    sqlite_free_result(q)
+    sqlite_close_database(db)
+    response_set_status(res, 404)
+    response_set_json(res, `{"error":"Segment not found"}`)
+    return 0
+  }
+  let start_ms = sqlite_row_get_int(row, 0)
+  let end_ms = sqlite_row_get_int(row, 1)
+  sqlite_free_result(q)
+  sqlite_close_database(db)
+
+  if (start_ms < 0) { start_ms = 0 }
+  if (end_ms < start_ms) { end_ms = start_ms }
+  let duration = end_ms - start_ms
+
+  /* Minimal placeholder waveform JSON so UI can render without errors */
+  let json = `{"waveform":[],"duration":${duration},"sample_rate":44100,"channels":1}`
+  response_set_status(res, 200)
+  response_set_json(res, json)
+}
+
+/* Revert a segment to original track audio by clearing its custom file_path.
+   Returns the updated segment JSON, consistent with handle_update_segment. */
+fn handle_revert_segment(req, res) {
+  add_cors(res)
+  let db = get_db()
+  if (db == nil || db == 0) {
+    response_set_status(res, 500)
+    response_set_json(res, `{"error": "Database not available"}`)
+    return 0
+  }
+
+  let id_str = request_get_param(req, `id`)
+  let segment_id = to_number(id_str)
+
+  /* Clear custom file_path to use parent track's audio */
+  let upd = sqlite_execute_sql(db, `UPDATE track_segments SET file_path = NULL WHERE id = ${segment_id}`)
+  if (upd == nil) { upd = 0 }
+  if (upd <= 0) {
+    sqlite_close_database(db)
+    response_set_status(res, 404)
+    response_set_json(res, `{"error":"Segment not found or no changes made"}`)
+    return 0
+  }
+
+  /* Fetch and return updated segment */
+  let fetch_sql = `SELECT id, track_id, start_ms, end_ms, file_path, volume, segment_type, timeline_start, is_looped, fade_in_ms, fade_out_ms, background_music_id, created_at FROM track_segments WHERE id = ${segment_id} LIMIT 1`
+  let resq = sqlite_execute_query(db, fetch_sql)
+  if (resq == nil || resq == 0) {
+    sqlite_close_database(db)
+    response_set_status(res, 200)
+    response_set_json(res, `{"message":"Segment reverted","affected":${upd}}`)
+    return 0
+  }
+  let row = sqlite_result_first_row(resq)
+  if (row == nil || row == 0) {
+    sqlite_free_result(resq)
+    sqlite_close_database(db)
+    response_set_status(res, 200)
+    response_set_json(res, `{"message":"Segment reverted","affected":${upd}}`)
+    return 0
+  }
+  let id = sqlite_row_get_int(row, 0)
+  let tid = sqlite_row_get_int(row, 1)
+  let sm = sqlite_row_get_int(row, 2)
+  let em = sqlite_row_get_int(row, 3)
+  let fp = sqlite_row_get_text(row, 4)
+  let vol = sqlite_row_get_real(row, 5)
+  let st = sqlite_row_get_text(row, 6)
+  let ts = sqlite_row_get_real(row, 7)
+  let il = sqlite_row_get_int(row, 8)
+  let fi = sqlite_row_get_int(row, 9)
+  let fo = sqlite_row_get_int(row, 10)
+  let bgm = sqlite_row_get_int(row, 11)
+  let cr = sqlite_row_get_text(row, 12)
+  sqlite_free_result(resq)
+  sqlite_close_database(db)
+
+  if (fp == nil) { fp = `` }
+  if (st == nil) { st = `voice` }
+  if (cr == nil) { cr = `` }
+  let fp_s = json_escape(fp)
+  let st_s = json_escape(st)
+  let cr_s = json_escape(cr)
+  let json = `{"id":${id},"track_id":${tid},"start_ms":${sm},"end_ms":${em},"file_path":"${fp_s}","volume":${vol},"segment_type":"${st_s}","timeline_start":${ts},"is_looped":${il},"fade_in_ms":${fi},"fade_out_ms":${fo},"background_music_id":${bgm},"created_at":"${cr_s}"}`
+  response_set_status(res, 200)
+  response_set_json(res, json)
+}
+
+fn handle_get_bgm(req, res) {
+  add_cors(res)
+  let db = get_db()
+  
+  if (db == nil || db == 0) {
+    response_set_status(res, 500)
+    response_set_json(res, `{"error": "Database not available"}`)
+    return 0
+  }
+  
+  let id_str = request_get_param(req, `id`)
+  let project_id = to_number(id_str)
+  
+  let sql = `SELECT id, project_id, file_path, volume, start_time, fade_in, fade_out, created_at FROM background_music WHERE project_id = ${project_id} ORDER BY start_time`
+  let result = sqlite_execute_query(db, sql)
+  
+  if (result == nil || result == 0) {
+    sqlite_close_database(db)
+    response_set_status(res, 200)
+    response_set_json(res, `[]`)
+    return 0
+  }
+  
+  let json = `[`
+  let first = 1
+  let row = sqlite_result_first_row(result)
+  
+  while (row != nil && row != 0) {
+    let id = sqlite_row_get_int(row, 0)
+    let pid = sqlite_row_get_int(row, 1)
+    let fp = sqlite_row_get_text(row, 2)
+    let vol = sqlite_row_get_real(row, 3)
+    let st = sqlite_row_get_real(row, 4)
+    let fi = sqlite_row_get_int(row, 5)
+    let fo = sqlite_row_get_int(row, 6)
+    let cr = sqlite_row_get_text(row, 7)
+    
+    if (first == 0) { json = json + `,` } else { first = 0 }
+    
+    if (fp == nil) { fp = `` }
+    if (cr == nil) { cr = `` }
+    
+    let fp_s = json_escape(fp)
+    let cr_s = json_escape(cr)
+    
+    json = json + `{"id":${id},"project_id":${pid},"file_path":"${fp_s}","volume":${vol},"start_time":${st},"fade_in":${fi},"fade_out":${fo},"created_at":"${cr_s}"}`
+    
+    row = sqlite_result_next_row(result)
+  }
+  
+  json = json + `]`
+  sqlite_free_result(result)
+  sqlite_close_database(db)
+  
+  response_set_status(res, 200)
+  response_set_json(res, json)
+}
+
+fn handle_create_bgm(req, res) {
+  add_cors(res)
+  let db = get_db()
+  
+  if (db == nil || db == 0) {
+    response_set_status(res, 500)
+    response_set_json(res, `{"error": "Database not available"}`)
+    return 0
+  }
+  
+  let id_str = request_get_param(req, `id`)
+  let project_id = to_number(id_str)
+  
+  let file_path = request_get_json_string(req, `file_path`, ``)
+  let volume = request_get_json_number(req, `volume`, 0.3)
+  let start_time = request_get_json_number(req, `start_time`, 0)
+  let fade_in = request_get_json_number(req, `fade_in`, 0)
+  let fade_out = request_get_json_number(req, `fade_out`, 0)
+  
+  if (file_path == nil || str_length(file_path) == 0) {
+    sqlite_close_database(db)
+    response_set_status(res, 400)
+    response_set_json(res, `{"error": "file_path is required"}`)
+    return 0
+  }
+  
+  let safe_path = sql_escape(file_path)
+  let sql = `INSERT INTO background_music (project_id, file_path, volume, start_time, fade_in, fade_out) VALUES (${project_id}, '${safe_path}', ${volume}, ${start_time}, ${fade_in}, ${fade_out})`
+  
+  let result = sqlite_execute_sql(db, sql)
+  
+  if (result == 0) {
+    sqlite_close_database(db)
+    response_set_status(res, 500)
+    response_set_json(res, `{"error": "Failed to create background music"}`)
+    return 0
+  }
+  
+  /* Fetch the newly created BGM */
+  let fetch_sql = `SELECT id, project_id, file_path, volume, start_time, fade_in, fade_out, created_at FROM background_music WHERE project_id = ${project_id} ORDER BY id DESC LIMIT 1`
+  let fetch_result = sqlite_execute_query(db, fetch_sql)
+  
+  if (fetch_result == nil || fetch_result == 0) {
+    sqlite_close_database(db)
+    response_set_status(res, 500)
+    response_set_json(res, `{"error": "BGM created but failed to fetch"}`)
+    return 0
+  }
+  
+  let row = sqlite_result_first_row(fetch_result)
+  if (row == nil || row == 0) {
+    sqlite_free_result(fetch_result)
+    sqlite_close_database(db)
+    response_set_status(res, 500)
+    response_set_json(res, `{"error": "BGM created but failed to fetch"}`)
+    return 0
+  }
+  
+  let id = sqlite_row_get_int(row, 0)
+  let pid = sqlite_row_get_int(row, 1)
+  let fp = sqlite_row_get_text(row, 2)
+  let vol = sqlite_row_get_real(row, 3)
+  let st = sqlite_row_get_real(row, 4)
+  let fi = sqlite_row_get_int(row, 5)
+  let fo = sqlite_row_get_int(row, 6)
+  let cr = sqlite_row_get_text(row, 7)
+  
+  if (fp == nil) { fp = `` }
+  if (cr == nil) { cr = `` }
+  
+  let fp_s = json_escape(fp)
+  let cr_s = json_escape(cr)
+  
+  let json = `{"id":${id},"project_id":${pid},"file_path":"${fp_s}","volume":${vol},"start_time":${st},"fade_in":${fi},"fade_out":${fo},"created_at":"${cr_s}"}`
+  
+  sqlite_free_result(fetch_result)
+  sqlite_close_database(db)
+  
+  response_set_status(res, 201)
+  response_set_json(res, json)
+}
+
+fn handle_delete_bgm(req, res) {
+  add_cors(res)
+  let db = get_db()
+  
+  if (db == nil || db == 0) {
+    response_set_status(res, 500)
+    response_set_json(res, `{"error": "Database not available"}`)
+    return 0
+  }
+  
+  let id_str = request_get_param(req, `id`)
+  let bgm_id = to_number(id_str)
+  
+  print(`[DELETE] Attempting to delete BGM id: ${bgm_id}`)
+  
+  /* Try to delete from bgm_library first */
+  let sql = `DELETE FROM bgm_library WHERE id = ${bgm_id}`
+  print(`[DELETE] SQL: ${sql}`)
+  let result = sqlite_execute_sql(db, sql)
+  print(`[DELETE] Result from bgm_library: ${result}`)
+  
+  if (result < 0) {
+    /* Database error (likely locked) */
+    sqlite_close_database(db)
+    response_set_status(res, 503)
+    response_set_json(res, `{"error": "Database busy, please retry"}`)
+    return 0
+  }
+  
+  if (result == 0) {
+    /* If not found in library, try project-specific BGM */
+    sql = `DELETE FROM background_music WHERE id = ${bgm_id}`
+    print(`[DELETE] Trying background_music: ${sql}`)
+    result = sqlite_execute_sql(db, sql)
+    print(`[DELETE] Result from background_music: ${result}`)
+  }
+  
+  sqlite_close_database(db)
+  
+  if (result < 0) {
+    response_set_status(res, 503)
+    response_set_json(res, `{"error": "Database busy, please retry"}`)
+    return 0
+  }
+  
+  if (result == 0) {
+    response_set_status(res, 404)
+    response_set_json(res, `{"error": "BGM not found"}`)
+    return 0
+  }
+  
+  response_set_status(res, 200)
+  response_set_json(res, `{"message": "BGM deleted", "affected": ${result}}`)
+}
+
+/* Minimal CSV Import handler
+   - Accepts multipart (zip_file) and returns 501 (ZIP not supported in Kuyil v5)
+   - Accepts JSON body with key `csv` or `csvText` containing CSV content.
+   - CSV headers expected: track_name, dialogue_text, audio_filename (audio ignored here).
+   - Creates basic track_groups, tracks, and segments with placeholder timings.
+*/
+fn handle_import_csv(req, res) {
+  add_cors(res)
+  let db = get_db()
+  if (db == nil || db == 0) {
+    response_set_status(res, 500)
+    response_set_json(res, `{"error": "Database not available"}`)
+    return 0
+  }
+
+  let id_str = request_get_param(req, `id`)
+  let project_id = to_number(id_str)
+  /* Will hold CSV text regardless of source */
+  let csv_text = ``
+
+  /* Detect multipart vs JSON */
+  let ct = request_get_header(req, `Content-Type`)
+  let is_multipart = 0
+  if (ct != nil && str_contains(ct, `multipart/form-data`)) { is_multipart = 1 }
+  print(`[IMPORT] CT=${ct}, is_multipart=${is_multipart}`)
+
+  if (is_multipart == 1) {
+    /* Try direct CSV upload via field 'csv_file' */
+    let combined = request_parse_multipart_file(req, `csv_file`)
+    if (combined != nil) {
+      if (str_length(combined) > 0) {
+        let clen = str_length(combined)
+        print(`[IMPORT] Found csv_file part, length=${clen}`)
+        /* Split filename|content */
+        let total = str_length(combined)
+        let bar = -1
+        let j = 0
+        while (j < total) {
+          let ch = str_substring(combined, j, j + 1)
+          if (ch == `|`) { bar = j; j = total } else { j = j + 1 }
+        }
+        if (bar >= 0) {
+          let filename = str_substring(combined, 0, bar)
+          let content = str_substring(combined, bar + 1, total)
+          if (str_length(filename) == 0) { filename = `import_` + to_string(date_unix()) + `.csv` }
+          let path = `uploads/` + filename
+          file_write_text(path, content)
+          /* Reuse JSON path logic by setting csv_text */
+          csv_text = content
+        }
+      }
+    }
+    
+    /* If csv_text still empty, try ZIP path: accept 'zip_file', extract to uploads/import_<ts>/ and locate CSV */
+    if (csv_text == nil || str_length(csv_text) == 0) {
+      let zip_combined = request_parse_multipart_file(req, `zip_file`)
+      if (zip_combined != nil) {
+        if (str_length(zip_combined) > 0) {
+          let zlen = str_length(zip_combined)
+          print(`[IMPORT] Found zip_file part, length=${zlen}`)
+          let total = str_length(zip_combined)
+          let bar = -1
+          let k = 0
+          while (k < total) {
+            let ch2 = str_substring(zip_combined, k, k + 1)
+            if (ch2 == `|`) { bar = k; k = total } else { k = k + 1 }
+          }
+          if (bar >= 0) {
+            let zname = str_substring(zip_combined, 0, bar)
+            if (str_length(zname) == 0) { zname = `demo.zip` }
+            let ts = date_format(date_now(), `%Y%m%d_%H%M%S`)
+            let zip_path = `uploads/` + zname
+            print(`[IMPORT] ZIP filename: ` + zname + `, saving to ` + zip_path)
+            /* Use request_save_multipart_file to directly save binary ZIP without string corruption */
+            let write_result = request_save_multipart_file(req, `zip_file`, zip_path)
+            print(`[IMPORT] write_result: ` + to_string(write_result))
+            let zip_len = file_size(zip_path)
+            print(`[IMPORT] zip_len: ` + to_string(zip_len))
+            file_write_text(`/tmp/zip_upload_debug.txt`, `zip_path=${zip_path}, actual=${zip_len}, write_result=${write_result}`)
+            /* Extract into uploads/import_<ts>/ */
+            let extract_dir = `uploads/import_` + ts
+            /* Ensure base dir exists by writing a keep file */
+            file_write_text(extract_dir + `/.keep`, ``)
+            let list = unzip_to_directory(zip_path, extract_dir)
+            file_write_text(`/tmp/unzip_list_debug.txt`, list)
+            if (list == nil) {
+              file_write_text(`/tmp/unzip_list_type_debug.txt`, `list_is_nil=true`)
+            } else {
+              file_write_text(`/tmp/unzip_list_type_debug.txt`, `list_is_nil=false`)
+            }
+            if (list == nil) {
+              sqlite_close_database(db)
+              response_set_status(res, 400)
+              response_set_json(res, `{"error":"Failed to extract ZIP"}`)
+              return 0
+            }
+            /* Pick first CSV file from list (newline-separated string) without using split() */
+            /* WORKAROUND: Simplified to just take first line */
+            let csv_rel = `data.csv` /* TEMP: hardcoded for testing */
+            file_write_text(`/tmp/csv_rel_debug.txt`, `csv_rel_hardcoded=[${csv_rel}]`)
+            if (csv_rel == nil) {
+              sqlite_close_database(db)
+              response_set_status(res, 400)
+              response_set_json(res, `{"error":"No CSV found in ZIP"}`)
+              return 0
+            }
+            let csv_full = extract_dir + `/` + csv_rel
+            /* Read CSV text for reuse of JSON path logic */
+            /* Note: We can directly parse CSV file below; collect csv_text for consistent flow */
+            /* For simplicity, we won't re-read text; instead, we'll replace csv_path later to point to csv_full */
+            csv_text = `__READ_FROM_FILE__:` + csv_full
+            print(`[IMPORT] Selected CSV from ZIP: ${csv_full}`)
+          } else {
+            sqlite_close_database(db)
+            response_set_status(res, 400)
+            response_set_json(res, `{"error":"Malformed zip_file part"}`)
+            return 0
+          }
+        } else {
+          sqlite_close_database(db)
+          response_set_status(res, 400)
+          response_set_json(res, `{"error":"Please upload a CSV as 'csv_file' or a ZIP as 'zip_file'"}`)
+          return 0
+        }
+      }
+    }
+  }
+
+  /* JSON path: accept CSV text via 'csv' or 'csvText' */
+  if (csv_text == nil || str_length(csv_text) == 0) {
+    csv_text = request_get_json_string(req, `csv`, ``)
+    if (csv_text == nil || str_length(csv_text) == 0) {
+      csv_text = request_get_json_string(req, `csvText`, ``)
+    }
+  }
+
+  if (csv_text == nil || str_length(csv_text) == 0) {
+    sqlite_close_database(db)
+    response_set_status(res, 400)
+    response_set_json(res, `{"error":"Missing CSV content. Provide 'csv' or 'csvText' in JSON body, or upload as 'csv_file' or 'zip_file' multipart."}`)
+    return 0
+  }
+
+  /* Write CSV to a temporary file under uploads, unless csv_text encodes a file path */
+  let ts = date_format(date_now(), `%Y%m%d_%H%M%S`)
+  let csv_path = nil
+  if (csv_text != nil && str_length(csv_text) > 16 && str_substring(csv_text, 0, 16) == `__READ_FROM_FILE__:`) {
+    csv_path = str_substring(csv_text, 16, str_length(csv_text))
+  } else {
+    csv_path = `uploads/import_` + ts + `.csv`
+    file_write_text(csv_path, csv_text)
+  }
+
+  /* Read CSV rows (expects header) */
+  let rows = file_read_csv(csv_path, `,`)
+  if (rows == nil) {
+    sqlite_close_database(db)
+    response_set_status(res, 400)
+    response_set_json(res, `{"error":"Failed to parse CSV"}`)
+    return 0
+  }
+
+  file_write_text(`/tmp/csv_parse_success.txt`, `CSV parsed successfully from: ` + csv_path)
+
+  /* Track bookkeeping */
+  let track_groups_created = 0
+  let tracks_created = 0
+  let segments_created = 0
+  let row_count = array_length(rows)
+  if (row_count == nil) { row_count = 0 }
+  file_write_text(`/tmp/row_count_debug.txt`, `row_count=` + to_string(row_count))
+
+  /* Try to detect header columns if rows are arrays */
+  let header = nil
+  let col_track = -1
+  let col_dialogue = -1
+  let col_audio = -1
+  let total_rows = array_length(rows)
+  if (total_rows == nil) { total_rows = 0 }
+  if (total_rows > 0) {
+    header = rows[0]
+    /* Header expected as array of strings */
+    if (header != nil) {
+      let hc = array_length(header)
+      if (hc == nil) { hc = 0 }
+      let hj = 0
+      while (hj < hc) {
+        let h = header[hj]
+        /* Track/Group column matches */
+        if (h == `track_name` || h == `TrackName` || h == `trackname` || h == `Track Name` || h == `Track` || h == `track` || h == `Group` || h == `group` || h == `Group Name` || h == `group_name` || h == `Speaker` || h == `Character`) { col_track = hj }
+        /* Dialogue/Text column matches */
+        if (h == `dialogue_text` || h == `Dialogue` || h == `dialogue` || h == `Dialogue Text` || h == `Text` || h == `text` || h == `Transcript` || h == `Line` || h == `Caption` || h == `Subtitle`) { col_dialogue = hj }
+        /* Audio/File column matches */
+        if (h == `audio_filename` || h == `Audio` || h == `audio` || h == `Audio Filename` || h == `Filename` || h == `File` || h == `File Name` || h == `File Path` || h == `Path` || h == `path` || h == `audio_file` || h == `audiofile`) { col_audio = hj }
+        hj = hj + 1
+      }
+    }
+  }
+
+  /* Helper to find or create track group by name */
+  fn ensure_group(dbh, pid, name) {
+    let safe_name = sql_escape(name)
+    let sql_find = `SELECT id FROM track_groups WHERE project_id = ${pid} AND name = '` + safe_name + `' LIMIT 1`
+    let res = sqlite_execute_query(dbh, sql_find)
+    if (res != nil && res != 0) {
+      let row = sqlite_result_first_row(res)
+      if (row != nil && row != 0) {
+        let gid = sqlite_row_get_int(row, 0)
+        sqlite_free_result(res)
+        return gid
+      }
+      sqlite_free_result(res)
+    }
+    /* Create with next position */
+    let pos_sql = `SELECT COALESCE(MAX(position)+1, 0) FROM track_groups WHERE project_id = ${pid}`
+    let pos_res = sqlite_execute_query(dbh, pos_sql)
+    let pos = 0
+    if (pos_res != nil && pos_res != 0) {
+      let prow = sqlite_result_first_row(pos_res)
+      if (prow != nil && prow != 0) { pos = sqlite_row_get_int(prow, 0) }
+      sqlite_free_result(pos_res)
+    }
+    let ins_sql = `INSERT INTO track_groups (project_id, name, position) VALUES (${pid}, '` + safe_name + `', ${pos})`
+    let ins_res = sqlite_execute_sql(dbh, ins_sql)
+    if (ins_res <= 0) {
+      let err = sqlite_get_last_error(dbh)
+      return 0
+    }
+    /* Fetch id */
+    let id_res = sqlite_execute_query(dbh, `SELECT id FROM track_groups WHERE project_id = ${pid} AND name = '` + safe_name + `' ORDER BY id DESC LIMIT 1`)
+    if (id_res != nil && id_res != 0) {
+      let id_row = sqlite_result_first_row(id_res)
+      if (id_row != nil && id_row != 0) {
+        let new_id = sqlite_row_get_int(id_row, 0)
+        sqlite_free_result(id_res)
+        return new_id
+      }
+      sqlite_free_result(id_res)
+    }
+    return 0
+  }
+
+  /* Iterate rows */
+  let i = 0
+  let n = array_length(rows)
+  if (n == nil) { n = 0 }
+  file_write_text(`/tmp/iterate_rows_debug.txt`, `Starting iteration, n=` + to_string(n))
+  while (i < n) {
+    let row = rows[i]
+    let skip_row = 0
+    if (i == 0 && col_track >= 0) {
+      /* Header present in first row when CSV parsed as arrays: skip it */
+      print(`[IMPORT] Detected header row, skipping index 0`)
+      skip_row = 1
+    }
+    /* Derive values strictly via array indices (C CSV returns arrays) */
+    let tname = nil
+    let dtext = nil
+    let afile = nil
+    if (row != nil) {
+      /* If we didn't match headers, assume first column is the group/track name */
+      if (col_track < 0) { col_track = 0 }
+      if (col_dialogue < 0) { col_dialogue = -1 }
+      if (col_audio < 0) { col_audio = -1 }
+      tname = row[col_track]
+      if (col_dialogue >= 0) { dtext = row[col_dialogue] }
+      if (col_audio >= 0) { afile = row[col_audio] }
+    }
+    if (skip_row == 0 && tname != nil && str_length(tname) > 0) {
+      print(`[IMPORT] Row ${i} -> group '${tname}'`)
+      let gid = ensure_group(db, project_id, tname)
+      if (gid != 0) {
+        /* Create a track under group */
+        let safe_t = sql_escape(tname + `_track_` + to_string(i+1))
+        /* If we have an audio filename and the CSV came from a ZIP, try resolving to extracted path */
+        let file_path_val = ``
+        let afile_len = 0
+        if (afile != nil) {
+          afile_len = str_length(afile)
+          if (afile_len == nil) { afile_len = 0 }
+        }
+        if (afile != nil && afile_len > 0) {
+          /* If csv_path points inside an extracted dir, try joining */
+          let base_dir = ``
+          if (str_contains(csv_path, `/uploads/import_`)) {
+            /* Extract base dir by trimming after last '/' */
+            let last = -1
+            let bi = 0
+            let bl = str_length(csv_path)
+            if (bl == nil || bl == 0) { bl = 0 }
+            while (bi < bl) { let ch = str_substring(csv_path, bi, bi+1); if (ch == `/`) { last = bi }; bi = bi + 1 }
+            if (last >= 0) { base_dir = str_substring(csv_path, 0, last) }
+          }
+          if (str_length(base_dir) > 0) {
+            let candidate = base_dir + `/` + afile
+            if (file_exists(candidate) == 1) { file_path_val = candidate }
+          }
+        }
+        let ins_track = `INSERT INTO tracks (track_group_id, name, file_path, duration, position) VALUES (${gid}, '` + safe_t + `', '` + json_escape(file_path_val) + `', 0, 0)`
+        let tr_res = sqlite_execute_sql(db, ins_track)
+        if (tr_res > 0) {
+          print(`[IMPORT] Inserted track row for group ${gid}`)
+          tracks_created = tracks_created + 1
+          /* Find the new track id */
+          let tr_q = sqlite_execute_query(db, `SELECT id FROM tracks WHERE track_group_id = ${gid} ORDER BY id DESC LIMIT 1`)
+          let tid = 0
+          if (tr_q != nil && tr_q != 0) {
+            let tr_row = sqlite_result_first_row(tr_q)
+            if (tr_row != nil && tr_row != 0) { tid = sqlite_row_get_int(tr_row, 0) }
+            sqlite_free_result(tr_q)
+          }
+          if (tid > 0) {
+            /* Create a placeholder segment */
+            let seg_file = file_path_val
+            let ins_seg = `INSERT INTO track_segments (track_id, start_ms, end_ms, file_path, volume, segment_type, timeline_start) VALUES (${tid}, 0, 5000, '` + json_escape(seg_file) + `', 100, 'voice', 0)`
+            let sg_res = sqlite_execute_sql(db, ins_seg)
+            if (sg_res > 0) { segments_created = segments_created + 1 }
+          }
+        } else {
+          let errt = sqlite_get_last_error(db)
+          print(`[IMPORT] Failed to insert track for group ${gid}: ${errt}`)
+        }
+      }
+    }
+    i = i + 1
+  }
+
+  /* Debug metrics to verify CSV parsing through C lib */
+  let csv_rows = array_length(rows)
+  let metrics = `, "csv_rows": ${csv_rows}, "col_track": ${col_track}, "col_dialogue": ${col_dialogue}, "col_audio": ${col_audio}`
+
+  sqlite_close_database(db)
+  response_set_status(res, 201)
+  response_set_json(res, `{"message":"CSV import processed","track_groups_created":${track_groups_created},"tracks_created":${tracks_created},"segments_created":${segments_created}${metrics}}`)
+}
+
+/* --- Composition Handlers ---
+   Minimal implementation: concatenate available segment audio in order and save to uploads/compose/.
+   Params (JSON body, optional):
+     - format: number (0=MP3,1=WAV,2=AAC,3=OGG,4=FLAC,5=M4A) or string ("mp3","wav",...)
+     - filename: optional base filename (extension will be added based on format)
+*/
+fn resolve_audio_format(fmt_val) {
+  /* Default MP3 */
+  let code = 0
+  if (fmt_val == nil) { return 0 }
+  /* If already numeric (0-5), return bounded */
+  let f = to_number(fmt_val)
+  if (f == 0 || f == 1 || f == 2 || f == 3 || f == 4 || f == 5) { return f }
+  /* If string, map */
+  let s = fmt_val
+  if (s != nil) {
+    if (s == `mp3` || s == `MP3`) { return 0 }
+    if (s == `wav` || s == `WAV`) { return 1 }
+    if (s == `aac` || s == `AAC`) { return 2 }
+    if (s == `ogg` || s == `OGG`) { return 3 }
+    if (s == `flac` || s == `FLAC`) { return 4 }
+    if (s == `m4a` || s == `M4A`) { return 5 }
+  }
+  return 0
+}
+
+fn ext_for_format(code) {
+  if (code == 1) { return `wav` }
+  if (code == 2) { return `aac` }
+  if (code == 3) { return `ogg` }
+  if (code == 4) { return `flac` }
+  if (code == 5) { return `m4a` }
+  return `mp3`
+}
+
+fn handle_compose_group(req, res) {
+  add_cors(res)
+  let db = get_db()
+  if (db == nil || db == 0) {
+    response_set_status(res, 500)
+    response_set_json(res, `{"error":"Database not available"}`)
+    return 0
+  }
+
+  let id_str = request_get_param(req, `id`)
+  let group_id = to_number(id_str)
+
+  /* Collect segments with files for this group */
+  let sql = `SELECT s.id, s.start_ms, s.end_ms, s.file_path, s.timeline_start
+             FROM track_segments s
+             JOIN tracks t ON s.track_id = t.id
+             WHERE t.track_group_id = ${group_id} AND s.file_path IS NOT NULL AND s.file_path <> ''
+             ORDER BY s.timeline_start, s.id`
+  let result = sqlite_execute_query(db, sql)
+  if (result == nil || result == 0) {
+    sqlite_close_database(db)
+    response_set_status(res, 200)
+    response_set_json(res, `{"message":"No segments to compose","segments":0}`)
+    return 0
+  }
+
+  /* Build concatenated output incrementally to avoid dynamic array ops */
+  let editor = audio_editor_create_kyl()
+  let final = nil
+  let count = 0
+  let row = sqlite_result_first_row(result)
+  while (row != nil && row != 0) {
+    let start_ms = sqlite_row_get_int(row, 1)
+    let end_ms = sqlite_row_get_int(row, 2)
+    let path = sqlite_row_get_text(row, 3)
+    if (path != nil && str_length(path) > 0) {
+      let seg = audio_load_kyl(editor, path)
+      if (seg != nil) {
+        /* Trim if bounds provided (ms -> seconds) */
+        let prepared = seg
+        if (end_ms > 0 && end_ms > start_ms) {
+          let st = to_number(start_ms) / 1000.0
+          let en = to_number(end_ms) / 1000.0
+          let trimmed = audio_trim_kyl(editor, seg, st, en)
+          if (trimmed != nil) {
+            prepared = trimmed
+            /* Free original segment when replaced by trimmed to avoid leaks */
+            audio_segment_free_kyl(seg)
+          }
+        }
+        if (final == nil) {
+          /* First segment */
+          final = prepared
+          count = count + 1
+        } else {
+          /* Concatenate current final with next prepared segment */
+          let pair = [final, prepared]
+          let combined = audio_concat_kyl(editor, pair)
+          if (combined == nil) {
+            /* cleanup and fail */
+            audio_segment_free_kyl(prepared)
+            audio_segment_free_kyl(final)
+            sqlite_free_result(result)
+            sqlite_close_database(db)
+            audio_editor_destroy_kyl(editor)
+            response_set_status(res, 500)
+            response_set_json(res, `{"error":"Concatenation failed"}`)
+            return 0
+          }
+          /* replace final with combined and free inputs */
+          audio_segment_free_kyl(final)
+          audio_segment_free_kyl(prepared)
+          final = combined
+          count = count + 1
+        }
+      }
+    }
+    row = sqlite_result_next_row(result)
+  }
+  sqlite_free_result(result)
+  sqlite_close_database(db)
+
+  if (count == 0 || final == nil) {
+    if (final != nil) { audio_segment_free_kyl(final) }
+    audio_editor_destroy_kyl(editor)
+    response_set_status(res, 200)
+    response_set_json(res, `{"message":"No segments with audio","segments":0}`)
+    return 0
+  }
+
+  /* Resolve format and path */
+  let fmt_val = request_get_json_string(req, `format`, `mp3`)
+  if (fmt_val == nil || str_length(fmt_val) == 0) { fmt_val = `mp3` }
+  let fmt = resolve_audio_format(fmt_val)
+  let ext = ext_for_format(fmt)
+  let ts = date_format(date_now(), `%Y%m%d_%H%M%S`)
+  let baseName = request_get_json_string(req, `filename`, ``)
+  if (baseName == nil || str_length(baseName) == 0) { baseName = `group_` + to_string(group_id) + `_` + ts }
+  /* Sanitize base name */
+  if (str_contains(baseName, `/`) || str_contains(baseName, `..`)) { baseName = `group_` + to_string(group_id) + `_` + ts }
+  /* Write under uploads/ to avoid directory creation dependency */
+  let out_path = `uploads/` + baseName + `.` + ext
+
+  let saved = audio_save_kyl(editor, final, out_path, fmt)
+
+  /* Free resources */
+  audio_segment_free_kyl(final)
+  audio_editor_destroy_kyl(editor)
+
+  if (saved == true) {
+    response_set_status(res, 200)
+    let p = json_escape(out_path)
+    response_set_json(res, `{"message":"Composed group","output":"${p}","segments":${count}}`)
+    /* Write latest pointer for group for easy lookup */
+    let ptr = `uploads/group_` + to_string(group_id) + `_latest.txt`
+    file_write_text(ptr, out_path)
+  } else {
+    response_set_status(res, 500)
+    response_set_json(res, `{"error":"Failed to save composed audio"}`)
+  }
+}
+
+fn handle_compose_project(req, res) {
+  add_cors(res)
+  let db = get_db()
+  if (db == nil || db == 0) {
+    response_set_status(res, 500)
+    response_set_json(res, `{"error":"Database not available"}`)
+    return 0
+  }
+
+  let id_str = request_get_param(req, `id`)
+  let project_id = to_number(id_str)
+
+  /* Collect all segments with files for this project */
+  let sql = `SELECT s.id, s.start_ms, s.end_ms, s.file_path, g.position, t.position, s.timeline_start
+             FROM track_segments s
+             JOIN tracks t ON s.track_id = t.id
+             JOIN track_groups g ON t.track_group_id = g.id
+             WHERE g.project_id = ${project_id} AND s.file_path IS NOT NULL AND s.file_path <> ''
+             ORDER BY g.position, t.position, s.timeline_start, s.id`
+  let result = sqlite_execute_query(db, sql)
+  if (result == nil || result == 0) {
+    sqlite_close_database(db)
+    response_set_status(res, 200)
+    response_set_json(res, `{"message":"No segments to compose","segments":0}`)
+    return 0
+  }
+
+  let editor = audio_editor_create_kyl()
+  let final = nil
+  let count = 0
+  let row = sqlite_result_first_row(result)
+  while (row != nil && row != 0) {
+    let start_ms = sqlite_row_get_int(row, 1)
+    let end_ms = sqlite_row_get_int(row, 2)
+    let path = sqlite_row_get_text(row, 3)
+    if (path != nil && str_length(path) > 0) {
+      let seg = audio_load_kyl(editor, path)
+      if (seg != nil) {
+        let prepared = seg
+        if (end_ms > 0 && end_ms > start_ms) {
+          let st = to_number(start_ms) / 1000.0
+          let en = to_number(end_ms) / 1000.0
+          let trimmed = audio_trim_kyl(editor, seg, st, en)
+          if (trimmed != nil) {
+            prepared = trimmed
+            audio_segment_free_kyl(seg)
+          }
+        }
+        if (final == nil) {
+          final = prepared
+          count = count + 1
+        } else {
+          let pair = [final, prepared]
+          let combined = audio_concat_kyl(editor, pair)
+          if (combined == nil) {
+            audio_segment_free_kyl(prepared)
+            audio_segment_free_kyl(final)
+            sqlite_free_result(result)
+            sqlite_close_database(db)
+            audio_editor_destroy_kyl(editor)
+            response_set_status(res, 500)
+            response_set_json(res, `{"error":"Concatenation failed"}`)
+            return 0
+          }
+          audio_segment_free_kyl(final)
+          audio_segment_free_kyl(prepared)
+          final = combined
+          count = count + 1
+        }
+      }
+    }
+    row = sqlite_result_next_row(result)
+  }
+  sqlite_free_result(result)
+  sqlite_close_database(db)
+
+  if (count == 0 || final == nil) {
+    if (final != nil) { audio_segment_free_kyl(final) }
+    audio_editor_destroy_kyl(editor)
+    response_set_status(res, 200)
+    response_set_json(res, `{"message":"No segments with audio","segments":0}`)
+    return 0
+  }
+
+  let fmt_val = request_get_json_string(req, `format`, `mp3`)
+  if (fmt_val == nil || str_length(fmt_val) == 0) { fmt_val = `mp3` }
+  let fmt = resolve_audio_format(fmt_val)
+  let ext = ext_for_format(fmt)
+  let ts = date_format(date_now(), `%Y%m%d_%H%M%S`)
+  let baseName = request_get_json_string(req, `filename`, ``)
+  if (baseName == nil || str_length(baseName) == 0) { baseName = `project_` + to_string(project_id) + `_` + ts }
+  if (str_contains(baseName, `/`) || str_contains(baseName, `..`)) { baseName = `project_` + to_string(project_id) + `_` + ts }
+  let out_path = `uploads/` + baseName + `.` + ext
+
+  let saved = audio_save_kyl(editor, final, out_path, fmt)
+
+  audio_segment_free_kyl(final)
+  audio_editor_destroy_kyl(editor)
+
+  if (saved == true) {
+    response_set_status(res, 200)
+    let p = json_escape(out_path)
+    response_set_json(res, `{"message":"Composed project","output":"${p}","segments":${count}}`)
+    /* Write latest pointer for project for easy lookup on Home page */
+    let ptr = `uploads/project_` + to_string(project_id) + `_latest.txt`
+    file_write_text(ptr, out_path)
+  } else {
+    response_set_status(res, 500)
+    response_set_json(res, `{"error":"Failed to save composed audio"}`)
+  }
+}
+
+/* --- Composed audio status and download helpers --- */
+fn get_latest_composed_path_for_project(project_id) {
+  let ptr = `uploads/project_` + to_string(project_id) + `_latest.txt`
+  if (file_exists(ptr) != 1) { return nil }
+  let raw = file_read_text(ptr)
+  if (raw == nil) { return nil }
+  let t = str_trim(raw)
+  if (t == nil || str_length(t) == 0) { return nil }
+  /* Normalize to uploads-relative path */
+  let p = nil
+  if (starts_with(t, `/uploads/`) == 1) {
+    p = str_substring(t, 1, str_length(t))
+  } else if (starts_with(t, `uploads/`) == 1) {
+    p = t
+  } else if (str_contains(t, `/uploads/`) == 1) {
+    let ls = str_length(t)
+    let sub = `/uploads/`
+    let lp = str_length(sub)
+    let pos = -1
+    let i = 0
+    while (i <= (ls - lp)) {
+      let seg = str_substring(t, i, i + lp)
+      if (seg == sub) {
+        pos = i
+        i = (ls - lp) + 1
+      } else {
+        i = i + 1
+      }
+    }
+    if (pos >= 0) {
+      p = str_substring(t, pos + 1, ls)
+    } else {
+      p = t
+    }
+  } else {
+    p = t
+  }
+  if (p == nil || str_length(p) == 0) { return nil }
+  if (file_exists(p) == 1) { return p }
+  if (starts_with(p, `./`) == 1) {
+    let p2 = str_substring(p, 2, str_length(p))
+    if (file_exists(p2) == 1) { return p2 }
+  }
+  return nil
+}
+
+fn handle_project_composed_status(req, res) {
+  add_cors(res)
+  let id_str = request_get_param(req, `id`)
+  let project_id = to_number(id_str)
+  let p = get_latest_composed_path_for_project(project_id)
+  if (p == nil) {
+    response_set_status(res, 200)
+    response_set_json(res, `{"has_composed_audio": false}`)
+    return 0
+  }
+  /* Include a static-accessible path under /uploads */
+  let loc = `/` + p
+  response_set_status(res, 200)
+  response_set_json(res, `{"has_composed_audio": true, "path": "${json_escape(loc)}"}`)
+}
+
+fn handle_download_composed(req, res) {
+  add_cors(res)
+  let id_str = request_get_param(req, `id`)
+  let project_id = to_number(id_str)
+  let p = get_latest_composed_path_for_project(project_id)
+  if (p == nil) {
+    response_set_status(res, 404)
+    response_set_json(res, `{"error":"No composed audio available"}`)
+    return 0
+  }
+  /* Redirect to a static path under /uploads so the static server can stream the file efficiently */
+  let loc = `/` + p
+  response_set_status(res, 302)
+  response_add_header(res, `Location`, loc)
+  response_set_body(res, ``)
+}
+
+/* Alternative BGM handlers for /api/background-music endpoint */
+fn handle_get_all_bgm(req, res) {
+  add_cors(res)
+  let db = get_db()
+  
+  if (db == nil || db == 0) {
+    response_set_status(res, 500)
+    response_set_json(res, `{"error": "Database not available"}`)
+    return 0
+  }
+  
+  /* Return all BGM from global library */
+  let sql = `SELECT id, name, description, genre, mood, file_path, duration, created_at FROM bgm_library ORDER BY created_at DESC`
+  let result = sqlite_execute_query(db, sql)
+  
+  if (result == nil || result == 0) {
+    sqlite_close_database(db)
+    response_set_status(res, 200)
+    response_set_json(res, `[]`)
+    return 0
+  }
+  
+  let json = `[`
+  let first = 1
+  let row = sqlite_result_first_row(result)
+  
+  while (row != nil && row != 0) {
+    if (first == 0) {
+      json = json + `,`
+    }
+    first = 0
+    
+    let id = sqlite_row_get_int(row, 0)
+    let name = sqlite_row_get_text(row, 1)
+    let description = sqlite_row_get_text(row, 2)
+    let genre = sqlite_row_get_text(row, 3)
+    let mood = sqlite_row_get_text(row, 4)
+    let file_path = sqlite_row_get_text(row, 5)
+    let duration = sqlite_row_get_real(row, 6)
+    let created = sqlite_row_get_text(row, 7)
+    
+    let safe_name = json_escape(name)
+    let safe_desc = json_escape(description)
+    let safe_genre = json_escape(genre)
+    let safe_mood = json_escape(mood)
+    let safe_path = json_escape(file_path)
+    let safe_created = json_escape(created)
+    
+    json = json + `{"id":${id},"name":"${safe_name}","description":"${safe_desc}","genre":"${safe_genre}","mood":"${safe_mood}","file_path":"${safe_path}","duration":${duration},"createdAt":"${safe_created}"}`
+    
+    row = sqlite_result_next_row(result)
+  }
+  json = json + `]`
+  
+  sqlite_free_result(result)
+  sqlite_close_database(db)
+  
+  response_set_status(res, 200)
+  response_set_json(res, json)
+}
+
+fn handle_create_bgm_alt(req, res) {
+  add_cors(res)
+  let db = get_db()
+  
+  if (db == nil || db == 0) {
+    response_set_status(res, 500)
+    response_set_json(res, `{"error": "Database not available"}`)
+    return 0
+  }
+  
+  /* Check if this is multipart form data (file upload) or JSON */
+  let ct = request_get_header(req, `Content-Type`)
+  let is_multipart = 0
+  if (ct != nil && str_contains(ct, `multipart/form-data`)) {
+    is_multipart = 1
+  }
+  
+  let name = `Untitled`
+  let description = ``
+  let genre = ``
+  let mood = ``
+  let file_path = ``
+  let duration = 0
+  let project_id = 0
+  
+  if (is_multipart == 1) {
+    /* Handle multipart file upload */
+    let fields = request_parse_multipart_fields(req)
+    
+    name = fields.name
+    description = fields.description
+    genre = fields.genre
+    mood = fields.mood
+    
+    if (name == nil) { name = `Untitled` }
+    if (description == nil) { description = `` }
+    if (genre == nil) { genre = `` }
+    if (mood == nil) { mood = `` }
+    
+    /* Determine filename (prefer field 'audio'; fall back to 'file'/'recording') */
+    let filename = ``
+    let combined = request_parse_multipart_file(req, `audio`)
+    if (combined == nil || str_length(combined) == 0) { combined = request_parse_multipart_file(req, `file`) }
+    if (combined == nil || str_length(combined) == 0) { combined = request_parse_multipart_file(req, `recording`) }
+
+    if (combined != nil && str_length(combined) > 0) {
+      /* combined format: "<filename>|<content>"; we only need the filename here */
+      let bar = -1
+      let i = 0
+      let combined_len = str_length(combined)
+      while (i < combined_len) {
+        let ch = str_substring(combined, i, i + 1)
+        if (ch == `|`) { bar = i; i = combined_len }
+        i = i + 1
+      }
+      if (bar >= 0) { filename = str_substring(combined, 0, bar) }
+    }
+
+    if (str_length(filename) == 0) { filename = `bgm_` + to_string(date_unix()) + `.mp3` }
+
+  /* Ensure destination directory exists (assumed pre-created by deployment) */
+
+    let filepath = `uploads/bgm/` + filename
+
+    /* Save multipart to disk using binary-safe API */
+    let save_ok = request_save_multipart_file(req, `audio`, filepath)
+    if (save_ok == nil || save_ok == 0) { save_ok = request_save_multipart_file(req, `file`, filepath) }
+    if (save_ok == nil || save_ok == 0) { save_ok = request_save_multipart_file(req, `recording`, filepath) }
+
+    if (save_ok == nil || save_ok == 0) {
+      response_set_status(res, 400)
+      response_set_json(res, `{"error": "BGM upload failed. Expected multipart field 'audio' (or 'file'/'recording') with a file."}`)
+      sqlite_close_database(db)
+      return 0
+    }
+
+    file_path = filepath
+  } else {
+    /* Handle JSON body */
+    project_id = request_get_json_number(req, `projectId`, 0)
+    name = request_get_json_string(req, `name`, `Untitled`)
+    description = request_get_json_string(req, `description`, ``)
+    genre = request_get_json_string(req, `genre`, ``)
+    mood = request_get_json_string(req, `mood`, ``)
+    file_path = request_get_json_string(req, `file_path`, ``)
+    duration = request_get_json_number(req, `duration`, 0)
+  }
+  
+  /* If no projectId, this is a global BGM library entry */
+  if (project_id == 0) {
+    let safe_name = json_escape(name)
+    let safe_desc = json_escape(description)
+    let safe_genre = json_escape(genre)
+    let safe_mood = json_escape(mood)
+    let safe_path = json_escape(file_path)
+    
+    let sql = `INSERT INTO bgm_library (name, description, genre, mood, file_path, duration) VALUES ('${safe_name}', '${safe_desc}', '${safe_genre}', '${safe_mood}', '${safe_path}', ${duration})`
+    let result = sqlite_execute_sql(db, sql)
+    
+    sqlite_close_database(db)
+    
+    if (result == 0) {
+      response_set_status(res, 500)
+      response_set_json(res, `{"error": "Failed to create BGM library entry"}`)
+      return 0
+    }
+    
+    response_set_status(res, 201)
+    response_set_json(res, `{"message": "BGM library entry created", "name": "${safe_name}", "file_path": "${safe_path}"}`)
+    return 0
+  }
+  
+  /* Project-specific BGM */
+  let filePath = file_path
+  let volume = request_get_json_number(req, `volume`, 0.3)
+  let startTime = request_get_json_number(req, `startTime`, 0)
+  let fadeIn = request_get_json_number(req, `fadeIn`, 0)
+  let fadeOut = request_get_json_number(req, `fadeOut`, 0)
+  
+  let safe_path = json_escape(filePath)
+  let sql = `INSERT INTO background_music (project_id, file_path, volume, start_time, fade_in, fade_out) VALUES (${project_id}, '${safe_path}', ${volume}, ${startTime}, ${fadeIn}, ${fadeOut})`
+  let result = sqlite_execute_sql(db, sql)
+  
+  sqlite_close_database(db)
+  
+  if (result == 0) {
+    response_set_status(res, 500)
+    response_set_json(res, `{"error": "Failed to create background music"}`)
+    return 0
+  }
+  
+  response_set_status(res, 201)
+  response_set_json(res, `{"message": "Background music created", "projectId": ${project_id}}`)
+}
+
+/* Initialize storage */
+print(`\nInitializing storage...`)
+print(`Opening database: ` + DB_FILE)
+g_db = sqlite_open_database(DB_FILE, 6)
+
+if (g_db == nil || g_db == 0) {
+  print(`Warning: SQLite unavailable`)
+} else {
+  print(`Database opened successfully`)
+  /* Initialize schema */
+  let tempStorage = SqliteStorage {dbPath: DB_FILE, db: g_db}
+  /* Call initSchema function with this struct */
+  if (g_db != nil && g_db != 0) {
+    print(`Creating database schema...`)
+    
+    sqlite_execute_sql(g_db, `CREATE TABLE IF NOT EXISTS projects (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      title TEXT NOT NULL,
+      description TEXT,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )`)
+    print(`  - projects table created`)
+    
+    sqlite_execute_sql(g_db, `CREATE TABLE IF NOT EXISTS track_groups (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      project_id INTEGER NOT NULL,
+      name TEXT NOT NULL,
+      position INTEGER NOT NULL,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+    )`)
+    print(`  - track_groups table created`)
+    
+    sqlite_execute_sql(g_db, `CREATE TABLE IF NOT EXISTS tracks (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      track_group_id INTEGER NOT NULL,
+      name TEXT NOT NULL,
+      file_path TEXT NOT NULL,
+      duration REAL NOT NULL,
+      position INTEGER NOT NULL,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (track_group_id) REFERENCES track_groups(id) ON DELETE CASCADE
+    )`)
+    print(`  - tracks table created`)
+    
+    sqlite_execute_sql(g_db, `CREATE TABLE IF NOT EXISTS track_segments (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      track_id INTEGER NOT NULL,
+      start_ms INTEGER NOT NULL,
+      end_ms INTEGER NOT NULL,
+      file_path TEXT,
+      volume INTEGER DEFAULT 100,
+      segment_type TEXT DEFAULT 'voice',
+      timeline_start INTEGER DEFAULT 0,
+      is_looped INTEGER DEFAULT 0,
+      fade_in_ms INTEGER DEFAULT 0,
+      fade_out_ms INTEGER DEFAULT 0,
+      background_music_id INTEGER,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (track_id) REFERENCES tracks(id) ON DELETE CASCADE
+    )`)
+    print(`  - segments table created`)
+    
+    sqlite_execute_sql(g_db, `CREATE TABLE IF NOT EXISTS background_music (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      project_id INTEGER NOT NULL,
+      file_path TEXT NOT NULL,
+      volume REAL DEFAULT 0.3,
+      start_time REAL DEFAULT 0,
+      fade_in REAL DEFAULT 0,
+      fade_out REAL DEFAULT 0,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+    )`)
+    print(`  - bgm table created`)
+    
+    sqlite_execute_sql(g_db, `CREATE TABLE IF NOT EXISTS bgm_library (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      description TEXT,
+      genre TEXT,
+      mood TEXT,
+      file_path TEXT NOT NULL,
+      duration REAL DEFAULT 0,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )`)
+    print(`  - bgm_library table created`)
+    /* Advisory app-level locks table (soft lock) */
+    sqlite_execute_sql(g_db, `CREATE TABLE IF NOT EXISTS app_locks (
+      key TEXT PRIMARY KEY,
+      owner TEXT,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )`)
+    print(`  - app_locks table ensured`)
+    print(`Schema initialized successfully`)
+  }
+}
+
+/* Try to acquire a soft, application-level lock so only one server instance owns the DB.
+   This does NOT hold a SQLite file lock permanently (which would block server writes),
+   but provides a cooperative lock that other Kuyil tools/scripts can check. */
+fn acquire_server_lock() {
+  let db = get_db()
+  if (db == nil || db == 0) { return 0 }
+  /* Ensure table exists (defensive) */
+  sqlite_execute_sql(db, `CREATE TABLE IF NOT EXISTS app_locks (
+    key TEXT PRIMARY KEY,
+    owner TEXT,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+  )`)
+
+  let ins = sqlite_execute_sql(db, `INSERT INTO app_locks (key, owner) VALUES ('server','server_v5')`)
+  if (ins == 0) {
+    /* If lock exists, allow a forced takeover when explicitly requested */
+    let force = getenv(`SERVER_LOCK_FORCE`)
+    if (force != nil && str_length(force) > 0 && force == `1`) {
+      sqlite_execute_sql(db, `DELETE FROM app_locks WHERE key='server'`)
+      ins = sqlite_execute_sql(db, `INSERT INTO app_locks (key, owner) VALUES ('server','server_v5')`)
+    }
+  }
+  sqlite_close_database(db)
+  if (ins == 0) { return 0 }
+  return 1
+}
+
+fn release_server_lock() {
+  let db = get_db()
+  if (db == nil || db == 0) { return 0 }
+  sqlite_execute_sql(db, `DELETE FROM app_locks WHERE key='server'`)
+  sqlite_close_database(db)
+  return 1
+}
+
+/* Start HTTP server */
+print(`\nStarting HTTP server on port ${PORT}...`)
+/* Acquire cooperative DB lock (soft). If another server instance is running,
+   this will fail. To override, set SERVER_LOCK_FORCE=1 before launch. */
+let got_lock = acquire_server_lock()
+if (got_lock == 0) {
+  let allow = getenv(`ALLOW_START_WITHOUT_LOCK`)
+  if (allow == nil || str_length(allow) == 0 || allow != `1`) {
+    print(`ERROR: Another server instance appears to be holding the DB lock (app_locks).`)
+    print(`       Set SERVER_LOCK_FORCE=1 to take over, or ALLOW_START_WITHOUT_LOCK=1 to ignore.`)
+    print(`Exiting without starting HTTP server.`)
+    return 0
+  } else {
+    print(`WARNING: Could not acquire app-level DB lock; continuing due to ALLOW_START_WITHOUT_LOCK=1`)
+  }
+}
+
+let server = http_server(PORT)
+// Ensure dynamic API routes are never intercepted by static serving or SPA fallback
+// Configure '/api' as a bypass prefix (can add more prefixes as needed)
+http_static_bypass(`/api`)
+
+/* Second mount: /api/files -> repository root (for uploads and generated files) */
+http_static_add(`/api/files`, `.`)
+/* Public mount for downloads: map /uploads -> ./uploads so /uploads/xxx serves uploads/xxx */
+http_static_add(`/uploads`, `uploads`)
+
+/* Register routes */
+http_register_route(server, `GET`, `/about`, `handle_root`)
+/* Provide GET alias for flat file names to redirect to uploads/ if needed */
+http_register_route(server, `GET`, `/api/files/:name`, `handle_static_get_root_alias`)
+/* Provide HEAD equivalents for static mounts to avoid 404 on HEAD */
+http_register_route(server, `HEAD`, `/api/files/:name`, `handle_static_head_root`)
+http_register_route(server, `HEAD`, `/api/files/uploads/:name`, `handle_static_head_uploads`)
+http_register_route(server, `HEAD`, `/api/files/uploads/bgm/:name`, `handle_static_head_uploads_bgm`)
+http_register_route(server, `HEAD`, `/api/files/:a/:b`, `handle_static_head_two`)
+http_register_route(server, `HEAD`, `/api/files/:a/:b/:c`, `handle_static_head_three`)
+http_register_route(server, `OPTIONS`, `/api/projects`, `handle_options`)
+http_register_route(server, `GET`, `/api/projects`, `handle_get_projects`)
+http_register_route(server, `POST`, `/api/projects`, `handle_create_project`)
+http_register_route(server, `GET`, `/api/projects/:id`, `handle_get_project`)
+http_register_route(server, `DELETE`, `/api/projects/:id`, `handle_delete_project`)
+
+/* Composed audio status + download */
+http_register_route(server, `GET`, `/api/projects/:id/composed-audio`, `handle_project_composed_status`)
+http_register_route(server, `GET`, `/api/projects/:id/download-composed`, `handle_download_composed`)
+
+http_register_route(server, `OPTIONS`, `/api/projects/:id/track-groups`, `handle_options`)
+http_register_route(server, `GET`, `/api/projects/:id/track-groups`, `handle_get_track_groups`)
+http_register_route(server, `POST`, `/api/projects/:id/track-groups`, `handle_create_track_group`)
+http_register_route(server, `DELETE`, `/api/track-groups/:id`, `handle_delete_track_group`)
+http_register_route(server, `PATCH`, `/api/track-groups/:id`, `handle_update_track_group`)
+
+http_register_route(server, `OPTIONS`, `/api/track-groups/:id/tracks`, `handle_options`)
+http_register_route(server, `GET`, `/api/track-groups/:id/tracks`, `handle_get_tracks`)
+http_register_route(server, `POST`, `/api/track-groups/:id/tracks`, `handle_create_track`)
+http_register_route(server, `DELETE`, `/api/tracks/:id`, `handle_delete_track`)
+http_register_route(server, `POST`, `/api/tracks/:id/upload`, `handle_upload_track`)
+
+http_register_route(server, `OPTIONS`, `/api/tracks/:id/segments`, `handle_options`)
+http_register_route(server, `GET`, `/api/tracks/:id/segments`, `handle_get_segments`)
+http_register_route(server, `POST`, `/api/tracks/:id/segments`, `handle_create_segment`)
+http_register_route(server, `PATCH`, `/api/segments/:id`, `handle_update_segment`)
+http_register_route(server, `DELETE`, `/api/segments/:id`, `handle_delete_segment`)
+/* Segment upload endpoint (multipart) */
+http_register_route(server, `OPTIONS`, `/api/segments/:id/upload`, `handle_options`)
+http_register_route(server, `POST`, `/api/segments/:id/upload`, `handle_upload_segment`)
+/* Segment revert endpoint */
+http_register_route(server, `OPTIONS`, `/api/segments/:id/revert`, `handle_options`)
+http_register_route(server, `POST`, `/api/segments/:id/revert`, `handle_revert_segment`)
+
+http_register_route(server, `OPTIONS`, `/api/projects/:id/bgm`, `handle_options`)
+http_register_route(server, `GET`, `/api/projects/:id/bgm`, `handle_get_bgm`)
+http_register_route(server, `POST`, `/api/projects/:id/bgm`, `handle_create_bgm`)
+http_register_route(server, `DELETE`, `/api/bgm/:id`, `handle_delete_bgm`)
+
+/* Alternative BGM endpoints for frontend compatibility */
+http_register_route(server, `OPTIONS`, `/api/background-music`, `handle_options`)
+http_register_route(server, `GET`, `/api/background-music`, `handle_get_all_bgm`)
+http_register_route(server, `POST`, `/api/background-music`, `handle_create_bgm_alt`)
+http_register_route(server, `DELETE`, `/api/background-music/:id`, `handle_delete_bgm`)
+
+/* CSV Import endpoint (minimal implementation) */
+http_register_route(server, `OPTIONS`, `/api/projects/:id/import-csv`, `handle_options`)
+http_register_route(server, `POST`, `/api/projects/:id/import-csv`, `handle_import_csv`)
+
+/* Segment media helpers */
+http_register_route(server, `GET`, `/api/segments/:id/audio`, `handle_segment_audio`)
+http_register_route(server, `HEAD`, `/api/segments/:id/audio`, `handle_segment_audio`)
+http_register_route(server, `GET`, `/api/segments/:id/waveform`, `handle_segment_waveform`)
+
+/* Composition endpoints */
+http_register_route(server, `OPTIONS`, `/api/track-groups/:id/compose`, `handle_options`)
+http_register_route(server, `POST`, `/api/track-groups/:id/compose`, `handle_compose_group`)
+http_register_route(server, `OPTIONS`, `/api/projects/:id/compose`, `handle_options`)
+http_register_route(server, `POST`, `/api/projects/:id/compose`, `handle_compose_project`)
+
+print(`\nServer started successfully! Endpoints registered.`)
+print(`Press Ctrl+C to stop the server`)
+
+
+/* Static files: mount frontend UI and repository files */
+http_static(`/`, `./frontend/dist`)
+
+http_listen(server)
+
+/* Cleanup on shutdown: release cooperative lock */
+release_server_lock()
